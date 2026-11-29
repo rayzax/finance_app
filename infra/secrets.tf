@@ -1,7 +1,12 @@
-# Secret containers only. The values of these three are added by the deploy
-# workflow (never by Terraform) so they do not land in state.
+# Secret containers only. The values of these are added by the deploy workflow
+# (never by Terraform) so they do not land in state.
+#
+# plaid-secret is the Plaid SANDBOX secret and plaid-production-secret the
+# PRODUCTION one (one client id serves both). The production container always
+# exists, but it is OPTIONAL: it is only mounted into Cloud Run when it has a
+# version (var.plaid_production_secret_enabled, see iam.tf and run.tf).
 locals {
-  external_secrets = toset(["plaid-client-id", "plaid-secret", "app-password-hash"])
+  external_secrets = toset(["plaid-client-id", "plaid-secret", "plaid-production-secret", "app-password-hash"])
 }
 
 resource "google_secret_manager_secret" "external" {

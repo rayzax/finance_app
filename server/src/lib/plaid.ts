@@ -1,24 +1,57 @@
 import { Configuration, PlaidApi, PlaidEnvironments } from 'plaid';
 import { getConfig } from './config';
 
-let client: PlaidApi | undefined;
-export function plaid(): PlaidApi {
+/** Each Reserve environment links banks in exactly one Plaid environment. Items remember theirs. */
+export type PlaidMode = 'sandbox' | 'production';
+export const PLAID_MODES: readonly PlaidMode[] = ['sandbox', 'production'];
+export const isPlaidMode = (v: unknown): v is PlaidMode => v === 'sandbox' || v === 'production';
+/** The mode of an item or environment that predates per-environment modes: everything stored before was sandbox. */
+export const modeOrSandbox = (v: { plaidMode?: PlaidMode } | undefined | null): PlaidMode => v?.plaidMode ?? 'sandbox';
+
+/** Thrown when a mode has no credentials configured (in practice: no PLAID_PRODUCTION_SECRET). Never crashes the process. */
+export class PlaidNotConfiguredError extends Error {
+  constructor(readonly mode: PlaidMode) {
+    super(`plaid_not_configured:${mode}`);
+  }
+}
+
+/** Plaid uses one client id for every environment and a separate secret per environment. */
+function secretFor(mode: PlaidMode): string {
+  const cfg = getConfig();
+  return mode === 'production' ? cfg.plaidProductionSecret : cfg.plaidSecret;
+}
+
+export function plaidConfigured(mode: PlaidMode): boolean {
+  return !!getConfig().plaidClientId && !!secretFor(mode);
+}
+
+const clients = new Map<PlaidMode, PlaidApi>();
+
+/** The Plaid client for one mode, created on first use. Throws PlaidNotConfiguredError without credentials. */
+export function plaid(mode: PlaidMode): PlaidApi {
+  let client = clients.get(mode);
   if (!client) {
-    const cfg = getConfig();
+    if (!plaidConfigured(mode)) throw new PlaidNotConfiguredError(mode);
     client = new PlaidApi(
       new Configuration({
-        basePath: PlaidEnvironments[cfg.plaidEnv],
+        basePath: PlaidEnvironments[mode],
         baseOptions: {
           headers: {
-            'PLAID-CLIENT-ID': cfg.plaidClientId,
-            'PLAID-SECRET': cfg.plaidSecret,
+            'PLAID-CLIENT-ID': getConfig().plaidClientId,
+            'PLAID-SECRET': secretFor(mode),
             'Plaid-Version': '2020-09-14',
           },
         },
       }),
     );
+    clients.set(mode, client);
   }
   return client;
+}
+
+/** For tests: drop the cached clients (and so re-read credentials from config). */
+export function resetPlaidClients(): void {
+  clients.clear();
 }
 
 export interface RedactedError {

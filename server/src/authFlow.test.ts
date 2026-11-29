@@ -239,8 +239,8 @@ describe('POST /api/auth/mfa', () => {
     expect(me.body).toEqual({
       authenticated: true, mustChangePassword: false,
       user: { id: user.id, username: 'alice', displayName: 'Alice Smith', initials: 'AS', role: 'member', platformOwner: false, envId: 'home' },
-      environment: { id: 'home', name: 'Home', role: 'member' },
-      environments: [{ id: 'home', name: 'Home', role: 'member' }],
+      environment: { id: 'home', name: 'Home', role: 'member', plaidMode: 'production', plaidAvailable: false },
+      environments: [{ id: 'home', name: 'Home', role: 'member', plaidMode: 'production', plaidAvailable: false }],
     });
     expect((await stored(user.id)).lastLoginAt).toBe(new Date(clock).toISOString());
   });

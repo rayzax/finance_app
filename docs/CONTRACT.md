@@ -10,9 +10,9 @@ The source of truth is `CLAUDE_CODE_PROMPT.md` plus `ui/`. This file pins down t
 - Listen on `process.env.PORT || 8080`.
 
 ## Environment variables (server)
-`NODE_ENV, PORT, BOOTSTRAP_ADMIN_USERNAME (default "drew"), BOOTSTRAP_ADMIN_NAME (default "Drew"), PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV (sandbox|production), SESSION_SECRET, APP_PASSWORD_HASH, GOOGLE_CLOUD_PROJECT, FIRESTORE_DATABASE (default "finance"), FIRESTORE_EMULATOR_HOST (dev), KMS_KEY_NAME (full resource name of the key; unset → dev crypto), DEV_ENCRYPTION_KEY (64 hex chars = 32 bytes), APP_TIMEZONE (default America/Denver), PUBLIC_URL (public base URL, e.g. https://reserve.example.com or the run.app URL), RUN_SERVICE_URL (the run.app URL), SCHEDULER_SA_EMAIL, STATIC_DIR`
+`NODE_ENV, PORT, BOOTSTRAP_ADMIN_USERNAME (default "drew"), BOOTSTRAP_ADMIN_NAME (default "Drew"), PLAID_CLIENT_ID, PLAID_SECRET (sandbox secret), PLAID_PRODUCTION_SECRET (optional), SESSION_SECRET, APP_PASSWORD_HASH, GOOGLE_CLOUD_PROJECT, FIRESTORE_DATABASE (default "finance"), FIRESTORE_EMULATOR_HOST (dev), KMS_KEY_NAME (full resource name of the key; unset → dev crypto), DEV_ENCRYPTION_KEY (64 hex chars = 32 bytes), APP_TIMEZONE (default America/Denver), PUBLIC_URL (public base URL, e.g. https://reserve.example.com or the run.app URL), RUN_SERVICE_URL (the run.app URL), SCHEDULER_SA_EMAIL, STATIC_DIR`
 
-Cloud Run secret env mapping: `PLAID_CLIENT_ID←plaid-client-id`, `PLAID_SECRET←plaid-secret`, `APP_PASSWORD_HASH←app-password-hash`, `SESSION_SECRET←session-secret`.
+Cloud Run secret env mapping: `PLAID_CLIENT_ID←plaid-client-id`, `PLAID_SECRET←plaid-secret`, `PLAID_PRODUCTION_SECRET←plaid-production-secret` (mounted only when the secret has a version), `APP_PASSWORD_HASH←app-password-hash`, `SESSION_SECRET←session-secret`.
 
 OIDC on `/api/internal/sync`: the audience must be either `RUN_SERVICE_URL` or `PUBLIC_URL`, and the email must be `SCHEDULER_SA_EMAIL` with `email_verified`. Cloud Scheduler targets `${RUN_SERVICE_URL}/api/internal/sync` with audience `RUN_SERVICE_URL`.
 
@@ -192,3 +192,14 @@ POST   /api/goals/:id/contribute {amount /* non-zero; negative = withdrawal */, 
 `runMigration` (`server/src/lib/migrate.ts`) runs at server startup (before listening; exits on failure so the previous revision keeps serving) and via the CLI. Idempotent. With no environments and existing users/data it creates "Home" (id `home`), converts each user's global role into a membership of Home (`lastEnvId` too), marks `BOOTSTRAP_ADMIN_USERNAME` (else the oldest admin) as `platformOwner`, stamps `envId: "home"` on every finance doc lacking one (batches <= 500 writes; snapshots, merchantRules and settings are moved to `home__<id>`), then records `migration.completedAt` on the Home environment; afterwards startup costs one document read. Fresh installs do nothing (bootstrap login creates Home). Legacy `users.role` is left in place and unused.
 
 `server/src/cli/admin.ts` (`npm run admin -- ...`, wrapper `scripts/admin.sh <project-id> <command>`) uses the operator's Application Default Credentials (`gcloud auth application-default login`): `reset-password <username> [--reset-mfa]` (prints a compliant temporary password once on stdout; creates the platform owner when there are no users at all), `migrate`, `list-users`. Every run writes an audit line (stderr) and a durable `adminAudit/{id}` document.
+
+
+## Plaid mode per environment
+
+- `environments/{id}.plaidMode: 'sandbox' | 'production'`. New environments: `production` (the platform owner may choose `sandbox` at creation via `POST /api/platform/environments {plaidMode}`). The startup migration (`migratePlaidModes`, also run by `admin migrate`) gives every environment without one `sandbox` (written only while missing, in a transaction) and stamps every item without `plaidMode` with its environment's mode. Idempotent. The fresh-install "Home" is created as `sandbox`.
+- `items/{id}.plaidMode` is set at exchange time and is authoritative for sync, refresh, removal, update-mode link tokens, the scheduler and webhooks. A missing value means sandbox.
+- `PATCH /api/platform/environments/:id {name?, plaidMode?}` (platform owner): changing the mode answers `409` while the environment has any item. CLI: `list-envs`, `set-env-mode <env> <mode>` (same rule).
+- `GET /api/platform/environments` rows add `plaidMode`, `hasItems`; the response adds `productionAvailable`. `/api/auth/me` and `/api/environments` entries (`environment`, `environments[]`) add `plaidMode` and `plaidAvailable` (credentials for that mode are configured).
+- `POST /api/plaid/link-token` and `/exchange` answer `503 {error:"bank_linking_unavailable"}` when the mode has no credentials. Link tokens carry `redirect_uri = ${PUBLIC_URL}/oauth-return` (retried without it when Plaid answers `INVALID_FIELD` because the URI is not registered in the dashboard).
+- Webhooks: the verifier returns the Plaid environment whose key verified the JWT; the route rejects (401) when it differs from the stored item's mode.
+- Web: `/oauth-return` (inside the authenticated shell) resumes Link with `receivedRedirectUri` from the link token saved in sessionStorage/localStorage.

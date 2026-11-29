@@ -2,7 +2,7 @@ import type { Transaction as PlaidTx, RemovedTransaction, AccountBase } from 'pl
 import { db, AccountDoc, ItemDoc, TransactionDoc } from './db';
 import { EnvRepo, findItemAnyEnv, listAllItems } from './envRepo';
 import { decryptToken } from './crypto';
-import { plaid, plaidErrorCode, logPlaidError } from './plaid';
+import { modeOrSandbox, plaid, plaidErrorCode, logPlaidError, PlaidNotConfiguredError, type PlaidMode } from './plaid';
 import { accountGroup, kindOf, mapCategory, normalizeMerchant, GROUP_ORDER, LIABILITY_GROUPS, Group } from './categories';
 import { monthOf, todayStr } from './dates';
 
@@ -167,13 +167,14 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
   const repo = new EnvRepo(found.envId);
   const itemRef = repo.items.ref(itemId);
   const item = found.item;
+  const mode = modeOrSandbox(item); // the item's own Plaid environment, never the environment's current setting
 
   try {
     const accessToken = await decryptToken(item.accessTokenEnc);
-    const accounts = await upsertAccounts(repo, itemId, item.institutionName, accessToken);
+    const accounts = await upsertAccounts(repo, itemId, item.institutionName, accessToken, mode);
 
     const changes = await collectChanges(
-      async (cursor) => (await plaid().transactionsSync({
+      async (cursor) => (await plaid(mode).transactionsSync({
         access_token: accessToken,
         cursor,
         count: 500,
@@ -189,14 +190,17 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
     // Cursor is saved only after all writes succeeded.
     await itemRef.set({ cursor: changes.nextCursor }, { merge: true });
 
-    await refreshRecurring(repo, itemId, accessToken, accounts);
+    await refreshRecurring(repo, itemId, accessToken, accounts, mode);
 
     await itemRef.set({ status: 'ok', error: null, lastSyncAt: new Date().toISOString() }, { merge: true });
     result.status = 'ok';
   } catch (e) {
     logPlaidError(`sync item ${itemId}`, e);
     const code = plaidErrorCode(e);
-    if (code === 'ITEM_LOGIN_REQUIRED') {
+    if (e instanceof PlaidNotConfiguredError) {
+      result.status = 'error';
+      await itemRef.set({ status: 'error', error: 'Bank linking is not configured' }, { merge: true });
+    } else if (code === 'ITEM_LOGIN_REQUIRED') {
       result.status = 'login_required';
       await itemRef.set({ status: 'login_required', error: 'Login required' }, { merge: true });
     } else {
@@ -207,8 +211,8 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
   return result;
 }
 
-async function upsertAccounts(repo: EnvRepo, itemId: string, institutionName: string, accessToken: string): Promise<string[]> {
-  const res = await plaid().accountsGet({ access_token: accessToken });
+async function upsertAccounts(repo: EnvRepo, itemId: string, institutionName: string, accessToken: string, mode: PlaidMode): Promise<string[]> {
+  const res = await plaid(mode).accountsGet({ access_token: accessToken });
   const list: AccountBase[] = res.data.accounts;
   const { own, foreign } = await repo.accounts.getMany(list.map((a) => a.account_id));
   const now = new Date().toISOString();
@@ -284,10 +288,10 @@ export function mapStream(s: any, direction: 'in' | 'out') {
   };
 }
 
-async function refreshRecurring(repo: EnvRepo, itemId: string, accessToken: string, accountIds: string[]): Promise<void> {
+async function refreshRecurring(repo: EnvRepo, itemId: string, accessToken: string, accountIds: string[], mode: PlaidMode): Promise<void> {
   if (!accountIds.length) return;
   try {
-    const res = await plaid().transactionsRecurringGet({ access_token: accessToken, account_ids: accountIds });
+    const res = await plaid(mode).transactionsRecurringGet({ access_token: accessToken, account_ids: accountIds });
     await repo.recurring.ref(itemId).set({
       envId: repo.envId,
       inflow: res.data.inflow_streams.map((s) => mapStream(s, 'in')),

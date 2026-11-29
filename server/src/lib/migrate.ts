@@ -3,6 +3,7 @@ import { audit } from './audit';
 import { db, FINANCE_COLLECTIONS, rawCol, type FinanceCollection } from './db';
 import { HOME_ENV_ID, HOME_ENV_NAME, type EnvironmentStore } from './environments';
 import { ID_SEP } from './envRepo';
+import { modeOrSandbox } from './plaid';
 import type { Role, UserDoc } from './users';
 
 /**
@@ -88,7 +89,7 @@ export async function runMigration(deps: { envStore: EnvironmentStore; now: () =
 
   if (!home && !legacyUsers.length && !hasLegacyData && userSnap.empty) return { status: 'fresh', counts: {} };
 
-  const env = await envStore.create(HOME_ENV_NAME, null, new Date(deps.now()), HOME_ENV_ID);
+  const env = await envStore.create(HOME_ENV_NAME, null, new Date(deps.now()), HOME_ENV_ID, 'sandbox'); // pre-environment data is sandbox data
   const counts: Record<string, number> = {};
 
   // ---- users ----
@@ -128,4 +129,38 @@ export async function runMigration(deps: { envStore: EnvironmentStore; now: () =
   await envStore.update(env.id, { migration: { completedAt: new Date(deps.now()).toISOString(), counts } });
   audit('env_migrated', { envId: env.id, envName: env.name, changes: Object.entries(counts).map(([k, v]) => `${k}:${v}`) });
   return { status: 'migrated', counts };
+}
+
+/**
+ * Per-environment Plaid mode migration. Idempotent and safe to run concurrently or repeatedly (every start runs it):
+ *  1. every environment without `plaidMode` gets `sandbox` (written only if still missing, in a transaction). Today's
+ *     only environment, "Home", holds sandbox data; real environments are created afterwards with `production`;
+ *  2. every item without `plaidMode` is stamped with its environment's mode, so the item is self-describing from then on.
+ * When everything is already stamped this costs one read of the environments and of the items.
+ */
+export interface PlaidModeMigrationResult { environments: number; items: number }
+
+export async function migratePlaidModes(envStore: EnvironmentStore): Promise<PlaidModeMigrationResult> {
+  let environments = 0;
+  const modes = new Map<string, ReturnType<typeof modeOrSandbox>>();
+  for (const env of await envStore.list()) {
+    if (!env.plaidMode && (await envStore.ensurePlaidMode(env.id, 'sandbox'))) environments++;
+  }
+  for (const env of await envStore.list()) modes.set(env.id, modeOrSandbox(env));
+
+  let items = 0;
+  for await (const docs of pages(rawCol.items() as never)) {
+    const todo = docs.filter((d) => {
+      const x = d.data();
+      return !x.plaidMode && typeof x.envId === 'string' && modes.has(x.envId);
+    });
+    for (let i = 0; i < todo.length; i += PAGE) {
+      const batch = db().batch();
+      for (const d of todo.slice(i, i + PAGE)) batch.set(d.ref, { plaidMode: modes.get(d.data().envId) }, { merge: true });
+      await batch.commit();
+    }
+    items += todo.length;
+  }
+  if (environments || items) audit('env_migrated', { changes: [`plaidMode:environments:${environments}`, `plaidMode:items:${items}`] });
+  return { environments, items };
 }

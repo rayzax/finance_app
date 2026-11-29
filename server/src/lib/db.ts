@@ -1,5 +1,6 @@
 import { Firestore } from '@google-cloud/firestore';
 import { getConfig } from './config';
+import type { PlaidMode } from './plaid';
 
 let fs: Firestore | undefined;
 export function db(): Firestore {
@@ -53,6 +54,8 @@ export interface ItemDoc {
   envId: string;
   institutionId?: string;
   institutionName: string;
+  /** Which Plaid environment holds this item. Set at exchange time; authoritative for sync, removal and webhooks. Missing = sandbox (legacy). */
+  plaidMode?: PlaidMode;
   accessTokenEnc: string;
   cursor?: string | null;
   status: ItemStatus;

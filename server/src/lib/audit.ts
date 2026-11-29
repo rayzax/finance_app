@@ -8,10 +8,10 @@ export type AuditEvent =
   | 'mfa_enrolled' | 'recovery_codes_regenerated'
   | 'password_changed' | 'password_change_failure'
   | 'user_created' | 'user_updated' | 'user_deleted' | 'user_password_reset' | 'user_mfa_reset'
-  | 'env_created' | 'env_renamed' | 'env_deleted' | 'env_switched' | 'env_migrated'
+  | 'env_created' | 'env_renamed' | 'env_deleted' | 'env_switched' | 'env_migrated' | 'env_mode_changed'
   | 'membership_added' | 'membership_removed' | 'membership_role_changed' | 'user_disabled' | 'user_enabled'
   | 'password_policy_upgrade_required'
-  | 'cli_reset_password' | 'cli_migrate' | 'cli_list_users' | 'cli_bootstrap_owner'
+  | 'cli_reset_password' | 'cli_migrate' | 'cli_set_env_mode' | 'cli_list_envs' | 'cli_list_users' | 'cli_bootstrap_owner'
   | 'logout';
 
 export interface AuditFields {

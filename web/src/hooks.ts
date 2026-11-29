@@ -68,7 +68,7 @@ export const usePeople = (enabled = true) =>
   useQuery({ queryKey: ['people'], queryFn: () => api<{ users: Person[] }>('/api/users'), enabled, staleTime: 0 });
 
 export const usePlatformEnvs = (enabled = true) =>
-  useQuery({ queryKey: ['platform-envs'], queryFn: () => api<{ environments: PlatformEnv[] }>('/api/platform/environments'), enabled, staleTime: 0 });
+  useQuery({ queryKey: ['platform-envs'], queryFn: () => api<{ environments: PlatformEnv[]; productionAvailable: boolean }>('/api/platform/environments'), enabled, staleTime: 0 });
 
 /** Switch the active environment: every cached finance query belongs to the old one, so drop them all. */
 export function useSwitchEnvironment() {

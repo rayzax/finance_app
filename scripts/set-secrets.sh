@@ -19,9 +19,21 @@ read -r -s -p "PLAID_CLIENT_ID: " PLAID_CLIENT_ID; echo
 set_secret PLAID_CLIENT_ID "$PLAID_CLIENT_ID"
 unset PLAID_CLIENT_ID
 
-read -r -s -p "PLAID_SECRET (for the environment you deploy: sandbox or production): " PLAID_SECRET; echo
+read -r -s -p "PLAID_SECRET (the SANDBOX secret; used by Test environments): " PLAID_SECRET; echo
 set_secret PLAID_SECRET "$PLAID_SECRET"
 unset PLAID_SECRET
+
+# Optional: the Plaid PRODUCTION secret (same client id). Without it, production environments show
+# "Bank linking isn't available yet". Press Enter to skip; run this script again later to add it.
+read -r -s -p "PLAID_PRODUCTION_SECRET (optional, Enter to skip): " PLAID_PRODUCTION_SECRET; echo
+if [[ -n "$PLAID_PRODUCTION_SECRET" ]]; then
+  set_secret PLAID_PRODUCTION_SECRET "$PLAID_PRODUCTION_SECRET"
+  PRODUCTION_SET=", PLAID_PRODUCTION_SECRET"
+else
+  PRODUCTION_SET=""
+  echo "Skipped PLAID_PRODUCTION_SECRET (an existing value, if any, is left as it is)."
+fi
+unset PLAID_PRODUCTION_SECRET
 
 read -r -p "Generate APP_PASSWORD_HASH from a password now? [Y/n] " ans
 if [[ "${ans:-Y}" =~ ^[Nn] ]]; then
@@ -34,4 +46,4 @@ fi
 set_secret APP_PASSWORD_HASH "$HASH"
 unset HASH
 
-echo "Done. Secrets set: PLAID_CLIENT_ID, PLAID_SECRET, APP_PASSWORD_HASH"
+echo "Done. Secrets set: PLAID_CLIENT_ID, PLAID_SECRET${PRODUCTION_SET}, APP_PASSWORD_HASH"

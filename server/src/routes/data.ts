@@ -8,7 +8,7 @@ import {
 import { addDays, dayLabel, daysLeftInMonth, isMonth, monthOf, rangeLabel, rangeStart, todayStr, Range } from '../lib/dates';
 import { buildForecast, Stream } from '../lib/forecast';
 import { computeTotals, writeSnapshot } from '../lib/sync';
-import { logPlaidError, plaid, plaidErrorCode } from '../lib/plaid';
+import { logPlaidError, modeOrSandbox, plaid, plaidErrorCode } from '../lib/plaid';
 import { decryptToken } from '../lib/crypto';
 import type { EnvRepo } from '../lib/envRepo';
 import { loadAccounts, parseBody, round2 } from './util';
@@ -284,7 +284,7 @@ export function dataRouter(): Router {
     const item = await repo.items.get(id);
     if (!item) { res.status(404).json({ error: 'Item not found' }); return; }
     try {
-      await plaid().itemRemove({ access_token: await decryptToken(item.accessTokenEnc) });
+      await plaid(modeOrSandbox(item)).itemRemove({ access_token: await decryptToken(item.accessTokenEnc) });
     } catch (e) {
       if (plaidErrorCode(e) !== 'ITEM_NOT_FOUND') {
         logPlaidError(`remove item ${id}`, e);

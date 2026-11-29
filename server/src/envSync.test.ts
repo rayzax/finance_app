@@ -47,7 +47,7 @@ async function addItem(envId: string, itemId: string, token: string) {
 beforeAll(saveEnv);
 afterAll(() => { restoreEnv(); setFirestoreForTests(null); });
 beforeEach(async () => {
-  baseEnv();
+  baseEnv({ PLAID_CLIENT_ID: 'client', PLAID_SECRET: 'sandbox-secret', PLAID_PRODUCTION_SECRET: 'prod-secret' });
   fake = new FakeFirestore();
   setFirestoreForTests(fake);
   _resetSyncState();

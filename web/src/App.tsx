@@ -12,6 +12,7 @@ import Home from './screens/Home';
 import Activity from './screens/Activity';
 import Budgets from './screens/Budgets';
 import Wealth from './screens/Wealth';
+import OAuthReturn from './screens/OAuthReturn';
 import { PlaidProvider } from './plaid';
 
 const queryClient = new QueryClient({
@@ -62,6 +63,7 @@ function Routing() {
         <Route path="activity" element={<Activity />} />
         <Route path="budgets" element={<Budgets />} />
         <Route path="wealth" element={<Wealth />} />
+        <Route path="oauth-return" element={<OAuthReturn />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

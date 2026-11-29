@@ -5,7 +5,7 @@ import { useGoals, useMe, useSummary, useSyncAll } from '../hooks';
 import { Ico, Ridge } from '../icons';
 import { usePlaid } from '../plaid';
 import type { Range } from '../types';
-import { ErrorBanner, Loading, Skeleton } from '../components/bits';
+import { ErrorBanner, Loading, Skeleton, TestBadge } from '../components/bits';
 import { NetWorthChart } from '../components/NetWorthChart';
 import { PullToRefresh } from '../components/PullToRefresh';
 import { SettingsSheet } from '../components/SettingsSheet';
@@ -29,7 +29,7 @@ export default function Home() {
   const header = (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-        <span style={{ fontSize: 13, color: 'var(--muted)' }}>{todayLong()}{multiEnv && meData?.environment ? ` · ${meData.environment.name}` : ''}</span>
+        <span style={{ fontSize: 13, color: 'var(--muted)' }}>{todayLong()}{multiEnv && meData?.environment ? ` · ${meData.environment.name}` : ''}{meData?.environment?.plaidMode === 'sandbox' && <TestBadge />}</span>
         <h1 className="serif" style={{ fontSize: 27, fontWeight: 600 }}>{greeting()}{firstName ? `, ${firstName}` : ''}</h1>
       </div>
       <button className="avatar-btn" aria-label="Profile and settings" onClick={() => setSettings(true)}>{user?.initials ?? ''}</button>
@@ -56,7 +56,9 @@ export default function Home() {
       <section className="card" aria-label="Get started" style={{ padding: '36px 24px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, textAlign: 'center', marginTop: 40 }}>
         <h2 className="serif" style={{ fontSize: 30, fontWeight: 600 }}>Link your first account</h2>
         <p className="muted" style={{ fontSize: 14, maxWidth: 280 }}>Connect a bank, card or brokerage to see your net worth, spending and forecast in one place.</p>
-        <button className="btn-gold" style={{ marginTop: 8 }} disabled={plaid.busy} onClick={() => plaid.start()}>{plaid.busy ? 'Opening…' : 'Link an account'}</button>
+        {plaid.available
+          ? <button className="btn-gold" style={{ marginTop: 8 }} disabled={plaid.busy} onClick={() => plaid.start()}>{plaid.busy ? 'Opening…' : 'Link an account'}</button>
+          : <p className="hint" role="status" style={{ marginTop: 8, maxWidth: 280 }}>Bank linking isn&apos;t available yet for this environment. It will work once the production connection is set up.</p>}
       </section>
     );
   } else if (s) {
@@ -81,7 +83,7 @@ export default function Home() {
         <section className="card" aria-label="Accounts">
           <div className="card-head">
             <h2>Accounts</h2>
-            <button className="textlink" disabled={plaid.busy} onClick={() => plaid.start()}>Link account</button>
+            {plaid.available && <button className="textlink" disabled={plaid.busy} onClick={() => plaid.start()}>Link account</button>}
           </div>
           {s.groups.map((g) => (
             <Link key={g.group} to={`/wealth?group=${g.group}`} className="row press">

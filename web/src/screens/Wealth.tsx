@@ -136,7 +136,9 @@ export default function Wealth() {
         </section>
       )}
 
-      <button className="btn-gold" disabled={plaid.busy} onClick={() => plaid.start()}>{plaid.busy ? 'Opening…' : 'Link an account'}</button>
+      {plaid.available
+        ? <button className="btn-gold" disabled={plaid.busy} onClick={() => plaid.start()}>{plaid.busy ? 'Opening…' : 'Link an account'}</button>
+        : <p className="hint" role="status">Bank linking isn&apos;t available yet for this environment. It will work once the production connection is set up.</p>}
     </main>
   );
 }

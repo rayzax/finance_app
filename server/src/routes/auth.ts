@@ -10,7 +10,7 @@ import {
 } from '../lib/auth';
 import { getConfig } from '../lib/config';
 import { decryptToken, encryptToken } from '../lib/crypto';
-import { HOME_ENV_ID, HOME_ENV_NAME, type EnvironmentStore } from '../lib/environments';
+import { envPlaidInfo, HOME_ENV_ID, HOME_ENV_NAME, type EnvironmentStore } from '../lib/environments';
 import { checkPasswordPolicy, policyErrorBody } from '../lib/passwordPolicy';
 import { FailureLimiter } from '../lib/rateLimit';
 import {
@@ -157,7 +157,7 @@ export function authRouter(deps: AuthRouterDeps): Router {
       // First ever login: promote the legacy single password to the first admin account (cost-12 rehash).
       try {
         // Fresh install: the first environment ("Home") and its platform-owner admin.
-        await envStore.create(HOME_ENV_NAME, null, new Date(t), HOME_ENV_ID);
+        await envStore.create(HOME_ENV_NAME, null, new Date(t), HOME_ENV_ID, 'sandbox');
         user = await store.create(newUserDoc({
           username, displayName: cfg.bootstrapAdminName, memberships: { [HOME_ENV_ID]: 'admin' }, platformOwner: true,
           passwordHash: await hashPassword(body.password, deps.bcryptCost), mustChangePassword: false, createdBy: null, now: new Date(t),
@@ -327,7 +327,7 @@ export function authRouter(deps: AuthRouterDeps): Router {
     const envs = [];
     for (const [id, role] of Object.entries(u.memberships)) {
       const e = await envStore.get(id);
-      if (e) envs.push({ id, name: e.name, role });
+      if (e) envs.push({ id, name: e.name, role, ...envPlaidInfo(e) });
     }
     envs.sort((a, b) => a.name.localeCompare(b.name));
     const active = envs.find((e) => e.id === req.envId) ?? null;

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { audit } from '../lib/audit';
 import { COOKIE_NAME, setSessionCookie, verifySessionToken, type AuthMiddleware } from '../lib/auth';
-import { ENV_NAME_MAX, type EnvironmentStore } from '../lib/environments';
+import { ENV_NAME_MAX, envPlaidInfo, type EnvironmentStore } from '../lib/environments';
 import type { UserStore } from '../lib/users';
 import { parseBody } from './util';
 
@@ -18,7 +18,7 @@ export function environmentsRouter(deps: EnvironmentsRouterDeps): Router {
     const out = [];
     for (const [id, role] of Object.entries(u.memberships)) {
       const e = await envStore.get(id);
-      if (e) out.push({ id, name: e.name, role });
+      if (e) out.push({ id, name: e.name, role, ...envPlaidInfo(e) });
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
   };

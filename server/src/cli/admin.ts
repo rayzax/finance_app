@@ -4,8 +4,10 @@ import { audit, setAuditSink, type AuditEvent } from '../lib/audit';
 import { hashPassword } from '../lib/auth';
 import { resetConfig } from '../lib/config';
 import { rawCol } from '../lib/db';
-import { FirestoreEnvironmentStore, HOME_ENV_ID, HOME_ENV_NAME } from '../lib/environments';
-import { runMigration } from '../lib/migrate';
+import { envPlaidMode, FirestoreEnvironmentStore, HOME_ENV_ID, HOME_ENV_NAME, setEnvPlaidMode } from '../lib/environments';
+import { countEnvItems } from '../lib/envRepo';
+import { isPlaidMode } from '../lib/plaid';
+import { migratePlaidModes, runMigration } from '../lib/migrate';
 import { generateTemporaryPassword } from '../lib/passwordPolicy';
 import { FirestoreUserStore, newUserDoc, normalizeUsername, USERNAME_RE, type StoredUser } from '../lib/users';
 
@@ -16,9 +18,11 @@ import { FirestoreUserStore, newUserDoc, normalizeUsername, USERNAME_RE, type St
  *   reset-password <username> [--reset-mfa]   new compliant temporary password (printed ONCE on stdout), forces a change
  *   migrate                                   convert a single-household database to environments (idempotent)
  *   list-users                                username, platformOwner, memberships, mfaEnrolled, disabled (no secrets)
+ *   list-envs                                 id, name, plaidMode (sandbox|production), members, linked items
+ *   set-env-mode <env> <sandbox|production>   change an environment's Plaid mode (only while it has no linked items)
  *
  * Options: --project <id> (or GOOGLE_CLOUD_PROJECT), --database <name> (or FIRESTORE_DATABASE, default "finance"),
- *          --region <r> (KMS key location, default us-central1), --yes (skip the confirmation), --json (list-users).
+ *          --region <r> (KMS key location, default us-central1), --yes (skip the confirmation), --json (list-users, list-envs).
  * stdout carries only the command's result (the password, or the table), so it is safe to capture; everything else is stderr.
  */
 export interface CliIo {
@@ -40,6 +44,9 @@ Commands:
                                             there are no users at all, it is created as platform owner + admin of "Home".
   migrate                                   Convert a single-household database to environments (idempotent).
   list-users                                List accounts (no hashes or secrets). --json for machine-readable output.
+  list-envs                                 List environments with their Plaid mode, people and linked items. --json too.
+  set-env-mode <env> <sandbox|production>   Change an environment's Plaid mode, by id or name. Refused while it has
+                                            linked institutions (remove them in the app first).
 
 Options:
   --project <id>     GCP project (or GOOGLE_CLOUD_PROJECT). Required unless FIRESTORE_EMULATOR_HOST is set.
@@ -101,7 +108,7 @@ export async function runCli(argv: string[], io: CliIo, deps: CliDeps = {}): Pro
       io.err(USAGE);
       return command || flags.has('help') ? 0 : 2;
     }
-    if (!['reset-password', 'migrate', 'list-users'].includes(command)) throw new CliError(`Unknown command "${command}"\n\n${USAGE}`);
+    if (!['reset-password', 'migrate', 'list-users', 'list-envs', 'set-env-mode'].includes(command)) throw new CliError(`Unknown command "${command}"\n\n${USAGE}`);
 
     const target = resolveTarget(flags, env);
     process.env.GOOGLE_CLOUD_PROJECT = target.projectId;
@@ -144,11 +151,47 @@ export async function runCli(argv: string[], io: CliIo, deps: CliDeps = {}): Pro
       return 0;
     }
 
+    if (command === 'list-envs') {
+      const members = (await users.list());
+      const rows = [];
+      for (const e of await envs.list()) {
+        rows.push({
+          id: e.id, name: e.name, plaidMode: envPlaidMode(e), plaidModeStored: !!e.plaidMode,
+          members: members.filter((u) => u.memberships[e.id]).length, items: await countEnvItems(e.id),
+        });
+      }
+      await record('cli_list_envs');
+      if (flags.has('json')) io.out(JSON.stringify(rows, null, 2) + '\n');
+      else {
+        const line = (c: string[]) => c.map((x, i) => x.padEnd([26, 24, 12, 8, 6][i])).join('  ').trimEnd();
+        io.out([line(['ID', 'NAME', 'PLAIDMODE', 'MEMBERS', 'ITEMS']),
+          ...rows.map((r) => line([r.id, r.name, r.plaidMode + (r.plaidModeStored ? '' : '*'), String(r.members), String(r.items)]))].join('\n') + '\n');
+        if (rows.some((r) => !r.plaidModeStored)) io.err('* no mode stored yet (treated as sandbox); it is written at the next server start or with: migrate');
+      }
+      return 0;
+    }
+
+    if (command === 'set-env-mode') {
+      if (positional.length !== 2 || !isPlaidMode(positional[1])) throw new CliError(`set-env-mode needs <environment> and sandbox|production\n\n${USAGE}`);
+      const all = await envs.list();
+      const want = positional[0];
+      const env = all.find((e) => e.id === want) ?? all.find((e) => e.name.toLowerCase() === want.toLowerCase());
+      if (!env) throw new CliError(`No environment "${want}". Run list-envs to see them.`);
+      await confirm(`Set the Plaid mode of "${env.name}" (${env.id}) to ${positional[1]}.`);
+      const out = await setEnvPlaidMode(envs, env.id, positional[1]);
+      if (!out.ok) throw new CliError(out.reason === 'has_items' ? `"${env.name}" has linked institutions. Remove them in the app first; the mode cannot change under existing items.` : `No environment "${want}".`);
+      await record('cli_set_env_mode', { changes: [`env:${env.id}`, `plaidMode:${envPlaidMode(env)}->${positional[1]}`] });
+      io.err(out.changed ? `"${env.name}" is now ${positional[1]}.` : `"${env.name}" was already ${positional[1]}.`);
+      return 0;
+    }
+
     if (command === 'migrate') {
       await confirm('This converts the database to environments (idempotent; take a Firestore export first if you have not).');
       const res = await runMigration({ envStore: envs, now, bootstrapUsername: (env.BOOTSTRAP_ADMIN_USERNAME?.trim() || 'drew').toLowerCase() });
-      await record('cli_migrate', { changes: [`status:${res.status}`, ...Object.entries(res.counts).map(([k, v]) => `${k}:${v}`)] });
+      const modes = await migratePlaidModes(envs);
+      await record('cli_migrate', { changes: [`status:${res.status}`, ...Object.entries(res.counts).map(([k, v]) => `${k}:${v}`), `plaidMode:environments:${modes.environments}`, `plaidMode:items:${modes.items}`] });
       io.err(`Migration: ${res.status} ${JSON.stringify(res.counts)}`);
+      io.err(`Plaid modes: ${JSON.stringify(modes)}`);
       return 0;
     }
 
@@ -165,7 +208,7 @@ export async function runCli(argv: string[], io: CliIo, deps: CliDeps = {}): Pro
       await confirm(`There are no users at all. This creates "${username}" as platform owner and admin of the environment "${HOME_ENV_NAME}".`);
       // Legacy single-household data (if any) is converted first, so it lands in Home before the owner exists.
       await runMigration({ envStore: envs, now, bootstrapUsername: username });
-      await envs.create(HOME_ENV_NAME, null, new Date(now()), HOME_ENV_ID);
+      await envs.create(HOME_ENV_NAME, null, new Date(now()), HOME_ENV_ID, 'sandbox');
       const temp = generateTemporaryPassword();
       user = await users.create(newUserDoc({
         username, displayName: username, memberships: { [HOME_ENV_ID]: 'admin' }, platformOwner: true,

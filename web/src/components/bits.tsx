@@ -16,3 +16,8 @@ export function ErrorBanner({ message, onRetry }: { message: string; onRetry?: (
 export function Loading({ label = 'Loading' }: { label?: string }) {
   return <span className="sr-only" role="status">{label}</span>;
 }
+
+/** Marks a Test (Plaid sandbox) environment. Production shows nothing. */
+export function TestBadge({ style }: { style?: CSSProperties }) {
+  return <span className="test-badge" style={style} title="Test environment: fake bank data from Plaid's sandbox">Test</span>;
+}

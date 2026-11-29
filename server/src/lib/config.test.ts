@@ -20,10 +20,16 @@ describe('loadConfig', () => {
     expect(loadConfig({ NODE_ENV: 'production' }).sessionSecret).toBe('');
   });
 
-  it('only treats PLAID_ENV=production as production Plaid', () => {
-    expect(loadConfig({ PLAID_ENV: 'production' }).plaidEnv).toBe('production');
-    expect(loadConfig({ PLAID_ENV: 'sandbox' }).plaidEnv).toBe('sandbox');
-    expect(loadConfig({ PLAID_ENV: 'development' }).plaidEnv).toBe('sandbox');
+  it('reads one client id and a secret per Plaid environment; the production secret is optional and PLAID_ENV is ignored', () => {
+    const cfg = loadConfig({ PLAID_CLIENT_ID: ' cid ', PLAID_SECRET: 'sbx', PLAID_ENV: 'production' });
+    expect(cfg).toMatchObject({ plaidClientId: 'cid', plaidSecret: 'sbx', plaidProductionSecret: '' });
+    expect('plaidEnv' in cfg).toBe(false);
+    expect(loadConfig({ PLAID_PRODUCTION_SECRET: ' prod\n' }).plaidProductionSecret).toBe('prod');
+  });
+
+  it('production startup does not require the production secret', () => {
+    const cfg = loadConfig({ NODE_ENV: 'production', KMS_KEY_NAME: 'k', SESSION_SECRET: 's', APP_PASSWORD_HASH: 'h', PLAID_CLIENT_ID: 'c', PLAID_SECRET: 'x' });
+    expect(() => assertStartupConfig(cfg)).not.toThrow();
   });
 
   it('trims the password hash and strips trailing slashes from URLs', () => {

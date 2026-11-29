@@ -5,7 +5,7 @@ import { api, errMsg } from '../api';
 import { timeAgo } from '../format';
 import { useMe, useSyncAll } from '../hooks';
 import { Sheet } from './Sheet';
-import { ErrorBanner } from './bits';
+import { ErrorBanner, TestBadge } from './bits';
 import { ChangePasswordSheet } from './ChangePassword';
 import { PeopleSheet } from './PeopleSheet';
 import { EnvSwitchSheet } from './EnvSwitchSheet';
@@ -76,7 +76,7 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
         </button>
         {me && (
           <div className="row" role="group" aria-label="Signed in as">
-            <span className="row-mid"><span className="row-title">{me.displayName}</span><span className="row-sub">@{me.username} · {me.role === 'admin' ? 'Admin' : 'Member'}{envName ? ` · ${envName}` : ''}</span></span>
+            <span className="row-mid"><span className="row-title">{me.displayName}</span><span className="row-sub">@{me.username} · {me.role === 'admin' ? 'Admin' : 'Member'}{envName ? ` · ${envName}` : ''}{meData?.environment?.plaidMode === 'sandbox' && <TestBadge />}</span></span>
           </div>
         )}
         {(meData?.environments.length ?? 0) > 1 && (

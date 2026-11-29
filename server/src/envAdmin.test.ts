@@ -256,11 +256,11 @@ describe('platform owner: environments', () => {
     expect(byName['Household One']).toMatchObject({ memberCount: 4 });
     expect(byName['Household One'].admins.map((x: { username: string }) => x.username).sort()).toEqual(['abby', 'adam']);
     expect(byName['Household Two']).toMatchObject({ memberCount: 2 });
-    expect(Object.keys(byName['Household One']).sort()).toEqual(['admins', 'createdAt', 'id', 'memberCount', 'name']);
+    expect(Object.keys(byName['Household One']).sort()).toEqual(['admins', 'createdAt', 'hasItems', 'id', 'memberCount', 'name', 'plaidMode']);
   });
 
   it('renames (audited) and deletes only empty environments', async () => {
-    expect((await w.send('patch', '/api/platform/environments/e1', owner.cookie, { name: 'Renamed One' })).body).toEqual({ id: 'e1', name: 'Renamed One' });
+    expect((await w.send('patch', '/api/platform/environments/e1', owner.cookie, { name: 'Renamed One' })).body).toMatchObject({ id: 'e1', name: 'Renamed One' });
     expect(events('env_renamed')[0]).toMatchObject({ envId: 'e1', envName: 'Renamed One', changes: ['from:Household One'] });
     expect((await w.send('patch', '/api/platform/environments/nope', owner.cookie, { name: 'x' })).status).toBe(404);
     expect((await w.send('delete', '/api/platform/environments/e1', owner.cookie)).status).toBe(409); // has members

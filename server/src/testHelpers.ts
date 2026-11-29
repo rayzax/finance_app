@@ -15,6 +15,7 @@ export const BCRYPT_TEST_COST = 4;
 const ENV_KEYS = [
   'SESSION_SECRET', 'APP_PASSWORD_HASH', 'RUN_SERVICE_URL', 'SCHEDULER_SA_EMAIL', 'PUBLIC_URL', 'NODE_ENV',
   'DEV_ENCRYPTION_KEY', 'KMS_KEY_NAME', 'BOOTSTRAP_ADMIN_USERNAME', 'BOOTSTRAP_ADMIN_NAME',
+  'PLAID_CLIENT_ID', 'PLAID_SECRET', 'PLAID_PRODUCTION_SECRET',
 ] as const;
 type EnvKey = (typeof ENV_KEYS)[number];
 const saved: Partial<Record<EnvKey, string | undefined>> = {};
@@ -40,7 +41,8 @@ export function baseEnv(extra: Partial<Record<EnvKey, string | undefined>> = {})
   setEnv({
     NODE_ENV: 'test', SESSION_SECRET: SECRET, DEV_ENCRYPTION_KEY: DEV_KEY, KMS_KEY_NAME: undefined,
     APP_PASSWORD_HASH: undefined, RUN_SERVICE_URL: undefined, SCHEDULER_SA_EMAIL: undefined, PUBLIC_URL: undefined,
-    BOOTSTRAP_ADMIN_USERNAME: undefined, BOOTSTRAP_ADMIN_NAME: undefined, ...extra,
+    BOOTSTRAP_ADMIN_USERNAME: undefined, BOOTSTRAP_ADMIN_NAME: undefined,
+    PLAID_CLIENT_ID: undefined, PLAID_SECRET: undefined, PLAID_PRODUCTION_SECRET: undefined, ...extra,
   });
 }
 

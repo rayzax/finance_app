@@ -14,7 +14,7 @@ scripts/bootstrap.sh <PROJECT_ID> <github_owner/repo> [region]    # region defau
 # optional custom domain: APP_DOMAIN=reserve.example.com scripts/bootstrap.sh ...
 ```
 
-This is idempotent. It enables the bootstrap APIs, creates the versioned state bucket `<project>-tfstate`, the `deployer` service account, and a Workload Identity pool and provider restricted to your repo (`assertion.repository == 'owner/repo'`), and sets the repository variables `GCP_PROJECT_ID, GCP_REGION, WIF_PROVIDER, DEPLOYER_SA, TF_STATE_BUCKET, PLAID_ENV` (and `APP_DOMAIN` if given). Without `gh`, it prints them for you to add under Settings > Secrets and variables > Actions > Variables.
+This is idempotent. It enables the bootstrap APIs, creates the versioned state bucket `<project>-tfstate`, the `deployer` service account, and a Workload Identity pool and provider restricted to your repo (`assertion.repository == 'owner/repo'`), and sets the repository variables `GCP_PROJECT_ID, GCP_REGION, WIF_PROVIDER, DEPLOYER_SA, TF_STATE_BUCKET` (and `APP_DOMAIN` if given). Without `gh`, it prints them for you to add under Settings > Secrets and variables > Actions > Variables.
 
 ### 2. Set GitHub secrets
 
@@ -22,7 +22,7 @@ This is idempotent. It enables the bootstrap APIs, creates the versioned state b
 scripts/set-secrets.sh <github_owner/repo>
 ```
 
-It prompts (no echo) for `PLAID_CLIENT_ID` and `PLAID_SECRET`, and generates `APP_PASSWORD_HASH` from the password you choose (via `npm run hash-password`). The secrets live in GitHub only until the workflow copies them into Secret Manager.
+It prompts (no echo) for `PLAID_CLIENT_ID`, `PLAID_SECRET` (the **sandbox** secret) and an optional `PLAID_PRODUCTION_SECRET` (press Enter to skip, run it again later to add it), and generates `APP_PASSWORD_HASH` from the password you choose (via `npm run hash-password`). The secrets live in GitHub only until the workflow copies them into Secret Manager.
 
 ### 3. Click Deploy
 
@@ -30,11 +30,11 @@ Actions > Deploy > Run workflow (it also runs on every push to `main`). The work
 
 1. Authenticates through Workload Identity Federation.
 2. `terraform apply` phase 1: APIs plus the secret containers and the generated session secret. Cloud Run fails to create a revision that references a secret with no versions, so the secret values must exist before the service does.
-3. Upserts the three secret versions (a new version only if the value differs from `latest`; values are never printed).
+3. Upserts the secret versions (a new version only if the value differs from `latest`; values are never printed). `plaid-production-secret` is optional: it is only mounted into Cloud Run once Secret Manager holds a version of it (see [Plaid environments](#plaid-environments)).
 4. `terraform apply` phase 2: everything else (Firestore `finance` + indexes, KMS, Artifact Registry, service accounts, Cloud Run, Scheduler, domain mapping).
 5. Builds and pushes the image, updates the Cloud Run service, smoke-tests `/api/health`, and writes the URL (and DNS records) to the job summary.
 
-You can override the Plaid environment per run with the `plaid_env` input.
+`PLAID_ENV` is gone: the Plaid environment is chosen per Reserve environment, not per deployment. The old `PLAID_ENV` repository variable, if you have one, is no longer read and can be deleted.
 
 ### 4. Add DNS records (custom domain, optional)
 
@@ -69,8 +69,8 @@ scripts/dev.sh
 One deployment can serve several households, e.g. you and your partner in one, your parents in another. Each **environment** has its own bank connections, accounts, transactions, budgets, goals and recurring costs; nobody can see another environment's data (every query and write is scoped by the session's environment inside `server/src/lib/envRepo.ts`).
 
 - **People and roles.** A person can belong to several environments, with a role in each: *admin* (manages that environment's people: add, set role, reset password/two-step, remove, and rename) or *member*. Anyone in more than one environment gets a switcher in Settings > Environment (the choice is remembered at next sign-in).
-- **Platform owner** (you, the bootstrap user). Settings > Environments: create an environment and name its first admin (a temporary password is shown once), rename, delete empty ones, and the owner can disable accounts or reset credentials for people who are in several environments. The platform owner has **no** access to a household's finances unless they are a member of it. Environment admins can only remove someone from *their* environment; disabling an account is the platform owner's job.
-- **Plaid.** Link a bank inside an environment and the item belongs to it. Webhooks and the scheduled sync find the item and write only into its environment.
+- **Platform owner** (you, the bootstrap user). Settings > Environments: create an environment (choose Test or Production) and name its first admin (a temporary password is shown once), rename, delete empty ones, and the owner can disable accounts or reset credentials for people who are in several environments. The platform owner has **no** access to a household's finances unless they are a member of it. Environment admins can only remove someone from *their* environment; disabling an account is the platform owner's job.
+- **Plaid.** Link a bank inside an environment and the item belongs to it. Webhooks and the scheduled sync find the item and write only into its environment. Each environment also has a Plaid mode, *Test (sandbox)* or *Production* (see [Plaid environments](#plaid-environments)).
 - **Upgrading from the single shared household.** The first start of the new version migrates in place (see `docs/CONTRACT.md`, "Environments migration"): a "Home" environment is created, existing people become its members, the bootstrap user becomes platform owner and all existing data is stamped as Home's. It is idempotent. **Take a Firestore export first** (`gcloud firestore export gs://<bucket> --database=finance`), because snapshots, merchant rules and budget settings are re-keyed.
 - A signed-in person with no environment sees a clear "No environment yet" screen.
 
@@ -93,6 +93,8 @@ Accounts only control who can sign in; what they see depends on their environmen
 ```bash
 gcloud auth application-default login                       # once; your own Google account, no keys
 scripts/admin.sh <project-id> list-users                    # username, platformOwner, memberships, mfaEnrolled, disabled
+scripts/admin.sh <project-id> list-envs                     # id, name, Plaid mode, people, linked items
+scripts/admin.sh <project-id> set-env-mode <env> sandbox    # or production; refused while the environment has linked items
 scripts/admin.sh <project-id> reset-password drew --reset-mfa   # prints a temporary password ONCE on stdout
 scripts/admin.sh <project-id> migrate                       # the environments migration (also runs at server start)
 ```
@@ -100,8 +102,27 @@ It talks straight to production Firestore as you (needs Firestore access on the 
 
 ## Plaid environments
 
-- **Sandbox**: fake data, test login `user_good` / `pass_good`. Default.
-- **Production**: real banks. Plaid shut down the *Development* environment in 2024, so there is nothing between the two. Limited Production access is enough for personal use. To switch: put the Production secret in `PLAID_SECRET` (`scripts/set-secrets.sh`), set the `PLAID_ENV` repository variable to `production` (or choose it in the Deploy run), and deploy. Re-link your accounts afterwards, since sandbox items do not carry over.
+Plaid's mode is a property of each Reserve environment, so one deployment can hold a sandbox playground next to real households.
+
+- **Test (sandbox)**: fake banks, login `user_good` / `pass_good`. Shown with a small "Test" badge. The original "Home" environment is Test (the migration marks it so); keep it as your scratch space.
+- **Production**: real banks. New environments default to Production. Plaid shut down the *Development* environment in 2024, so there is nothing between the two. Limited Production access is enough for a household or two.
+- The platform owner picks the mode when creating an environment (Settings > Environments > New environment) and can change it later **only while that environment has no linked institutions** (Settings > Environments > the environment, or `scripts/admin.sh <project> set-env-mode <env> sandbox|production`). `scripts/admin.sh <project> list-envs` shows every environment's mode.
+- Every linked item also records the mode it was linked in; that is authoritative for syncing, removal and its webhooks.
+- **Credentials.** One `PLAID_CLIENT_ID`, plus a secret per Plaid environment: `PLAID_SECRET` is the **sandbox** secret (unchanged), `PLAID_PRODUCTION_SECRET` is the optional production one. `PLAID_ENV` no longer exists. Until the production secret is configured, production environments show "Bank linking isn't available yet" (the API answers `503 {"error":"bank_linking_unavailable"}`) and sandbox keeps working.
+- **Adding the production secret.** Run `scripts/set-secrets.sh` and paste it (or `gh secret set PLAID_PRODUCTION_SECRET`), then re-run Deploy. Infra: `plaid-production-secret` always exists as a Secret Manager container (created in phase 1 with the others), and the runtime service account can always read it, but Cloud Run only mounts it as `PLAID_PRODUCTION_SECRET` when the workflow finds an enabled version in Secret Manager after the upsert step (`-var plaid_production_secret_enabled=true`). That is more robust than a placeholder version: no sentinel value can leak into the app, a missing secret can never stop a revision from starting, and a value added once keeps being mounted even if the GitHub secret is deleted later.
+- **Webhooks.** A Plaid webhook key id belongs to one Plaid environment. The server looks the key up in sandbox and in production (cached per mode), accepts whichever verifies the signature, and then requires that environment to equal the stored item's mode. A webhook signed by sandbox cannot act on a production item, or the reverse. The body is parsed and trusted only after that.
+
+### OAuth banks (Chase, Bank of America, Wells Fargo, Capital One, ...)
+
+In production most large US banks use Plaid's OAuth flow: Link sends the user to the bank (its site or app), and the bank returns them to a registered redirect URI. Reserve handles this at `${PUBLIC_URL}/oauth-return`:
+
+1. Every link token is created with `redirect_uri = ${PUBLIC_URL}/oauth-return` (sandbox too, so you can test with the sandbox institution "Platypus OAuth Bank", `ins_127287`). If Plaid rejects it because it is not registered yet, the server retries without it, so ordinary banks keep working and only OAuth banks wait for the dashboard setting below.
+2. The web app saves the link token (sessionStorage, plus a short-lived copy in localStorage) before opening Link.
+3. After the bank, `/oauth-return?oauth_state_id=...` re-opens Link with `receivedRedirectUri` and the saved token, then runs the normal exchange and returns to Wealth.
+
+**Plaid dashboard.** Developers > API > Allowed redirect URIs: add exactly `https://<your PUBLIC_URL host>/oauth-return` (your custom domain if `APP_DOMAIN` is set, otherwise the `run.app` URL; Production requires https). Set it for both Sandbox and Production if you want to test OAuth in Test environments. Production OAuth institutions also need the "OAuth institutions" / security questionnaire approval in the dashboard before they become available.
+
+**Limitations.** On an iPhone, when Link hands off to a bank's *app* (or the bank opens its page in Safari), iOS returns through a link that opens in **Safari, not the home-screen app**. Home-screen apps do not share storage with Safari, so the return page cannot find the saved link token and shows "We couldn't resume the bank connection". Nothing is linked and nothing is lost; start again from the home-screen app and choose the bank's web login if it offers one, or finish the link once in Safari (sign in there, then link). Banks that authenticate in the same browser window return into the home-screen app normally. If the app was evicted from memory during the handoff, the localStorage copy of the token lets it resume.
 
 ## Security model
 
@@ -110,13 +131,13 @@ It talks straight to production Firestore as you (needs Firestore access on the 
 - Plaid webhooks are verified (ES256 JWT, `iat` age, SHA-256 of the raw body). `/api/internal/sync` accepts only an OIDC token from the scheduler service account with the service URL as audience.
 - Plaid `access_token`s are encrypted with Cloud KMS (key `plaid-tokens`, 90-day rotation) before they reach Firestore, and are never sent to the browser or logged.
 - Cloud Run is publicly invocable (`allUsers`) because the app has its own login. No load balancer, no WAF.
-- Least privilege: the runtime SA has `datastore.user`, `secretAccessor` on its four secrets only, and `cloudkms.cryptoKeyEncrypterDecrypter` on the one key. The scheduler SA has `run.invoker` on the service only. There are no service account keys anywhere; CI uses WIF, limited to this repo.
+- Least privilege: the runtime SA has `datastore.user`, `secretAccessor` on its five secrets only (the production Plaid secret is optional), and `cloudkms.cryptoKeyEncrypterDecrypter` on the one key. The scheduler SA has `run.invoker` on the service only. There are no service account keys anywhere; CI uses WIF, limited to this repo.
 - **Terraform state**: the Plaid and password-hash values are added by the workflow and never touch state. The generated `session-secret` **is** in state (it comes from `random_password`). The state bucket is private (public access prevention, uniform access) and versioned; only the deployer SA (storage.admin on that bucket) and project owners can read it. Treat the bucket accordingly. To rotate the session secret (which signs out all sessions): `terraform -chdir=infra apply -replace=random_password.session` with your usual `-var`s, then redeploy.
 - Note the deployer SA is powerful (project IAM admin). It can only be assumed by workflows from your repo, so protect the repo (branch protection on `main`).
 
 ## Costs
 
-Only these services are used: Cloud Run (min instances 0, max 2, 1 vCPU / 512Mi), Firestore, Cloud KMS (one key), Secret Manager (four secrets), Cloud Scheduler (one job; the first three are free per billing account), and Artifact Registry (only the 10 most recent images are kept). For one user this is typically a few cents to a couple of dollars per month, mostly KMS and Secret Manager. Plaid has its own pricing for Production. There is no load balancer.
+Only these services are used: Cloud Run (min instances 0, max 2, 1 vCPU / 512Mi), Firestore, Cloud KMS (one key), Secret Manager (five secrets, one optional), Cloud Scheduler (one job; the first three are free per billing account), and Artifact Registry (only the 10 most recent images are kept). For one user this is typically a few cents to a couple of dollars per month, mostly KMS and Secret Manager. Plaid has its own pricing for Production. There is no load balancer.
 
 ## Layout
 

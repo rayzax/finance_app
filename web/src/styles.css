@@ -65,6 +65,8 @@ h1,h2,h3,p{margin:0}
 .tag{font-size:11px;font-weight:600;letter-spacing:.02em;white-space:nowrap}
 .tag.gold{color:var(--gold)}
 .tag.soft{color:var(--muted-2)}
+.test-badge{display:inline-block;flex:none;vertical-align:middle;margin-left:6px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;
+  font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;line-height:1.5;color:var(--muted-2)}
 
 /* controls */
 .seg{display:flex;gap:4px;background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-control);padding:3px}

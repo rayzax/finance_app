@@ -2,15 +2,6 @@ name: Deploy
 
 on:
   workflow_dispatch:
-    inputs:
-      plaid_env:
-        description: Plaid environment (default uses the PLAID_ENV repository variable)
-        type: choice
-        options:
-          - from-repo-variable
-          - sandbox
-          - production
-        default: from-repo-variable
   push:
     branches: [main]
 
@@ -38,21 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve Plaid environment
-        env:
-          INPUT_PLAID_ENV: ${{ inputs.plaid_env }}
-          VAR_PLAID_ENV: ${{ vars.PLAID_ENV }}
-        run: |
-          env_name="${INPUT_PLAID_ENV:-from-repo-variable}"
-          if [[ "$env_name" == "from-repo-variable" ]]; then
-            env_name="${VAR_PLAID_ENV:-sandbox}"
-          fi
-          case "$env_name" in
-            sandbox|production) ;;
-            *) echo "::error::Invalid PLAID_ENV '$env_name'"; exit 1 ;;
-          esac
-          echo "PLAID_ENV=$env_name" >> "$GITHUB_ENV"
-
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
@@ -77,7 +53,6 @@ jobs:
           terraform apply -input=false -auto-approve \
             -var "project_id=${GCP_PROJECT_ID}" \
             -var "region=${GCP_REGION}" \
-            -var "plaid_env=${PLAID_ENV}" \
             -var "app_domain=${APP_DOMAIN}" \
             -target=google_project_service.apis \
             -target=google_secret_manager_secret.external \
@@ -88,12 +63,18 @@ jobs:
         env:
           PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
           PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
+          PLAID_PRODUCTION_SECRET: ${{ secrets.PLAID_PRODUCTION_SECRET }}
           APP_PASSWORD_HASH: ${{ secrets.APP_PASSWORD_HASH }}
         run: |
           set -euo pipefail
+          # An optional secret (second argument "optional") may be empty: it is then skipped, not an error.
           upsert() {
-            local name="$1" val="$2"
+            local name="$1" val="$2" optional="${3:-}"
             if [[ -z "$val" ]]; then
+              if [[ "$optional" == "optional" ]]; then
+                echo "${name}: not provided (optional)"
+                return 0
+              fi
               echo "::error::GitHub secret for ${name} is not set (run scripts/set-secrets.sh)"
               exit 1
             fi
@@ -112,7 +93,20 @@ jobs:
           }
           upsert plaid-client-id "$PLAID_CLIENT_ID"
           upsert plaid-secret "$PLAID_SECRET"
+          upsert plaid-production-secret "$PLAID_PRODUCTION_SECRET" optional
           upsert app-password-hash "$APP_PASSWORD_HASH"
+
+          # Cloud Run can only mount plaid-production-secret once it has an enabled version. Decide that from
+          # Secret Manager itself (not from the GitHub secret), so a value added earlier keeps working even if
+          # the GitHub secret is later removed.
+          has_version="$(gcloud secrets versions list plaid-production-secret --project="$GCP_PROJECT_ID" \
+            --filter="state=ENABLED" --limit=1 --format="value(name)")"
+          if [[ -n "$has_version" ]]; then
+            echo "PLAID_PRODUCTION_ENABLED=true" >> "$GITHUB_ENV"
+          else
+            echo "PLAID_PRODUCTION_ENABLED=false" >> "$GITHUB_ENV"
+            echo "::notice::No Plaid production secret yet: production environments will show bank linking as unavailable"
+          fi
 
       - name: Terraform apply (phase 2, full)
         working-directory: infra
@@ -120,7 +114,7 @@ jobs:
           terraform apply -input=false -auto-approve \
             -var "project_id=${GCP_PROJECT_ID}" \
             -var "region=${GCP_REGION}" \
-            -var "plaid_env=${PLAID_ENV}" \
+            -var "plaid_production_secret_enabled=${PLAID_PRODUCTION_ENABLED}" \
             -var "app_domain=${APP_DOMAIN}"
 
       - name: Read Terraform outputs
@@ -172,7 +166,7 @@ jobs:
             echo "- URL: ${PUBLIC_URL}"
             echo "- Run URL: ${RUN_URL}"
             echo "- Image: \`${AR_REPO}:${GITHUB_SHA}\`"
-            echo "- Plaid environment: \`${PLAID_ENV}\`"
+            echo "- Plaid: sandbox always; production bank linking: \`${PLAID_PRODUCTION_ENABLED}\`"
             if [[ -n "${APP_DOMAIN}" ]]; then
               echo
               echo "### DNS records for ${APP_DOMAIN}"

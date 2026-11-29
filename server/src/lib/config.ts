@@ -6,7 +6,8 @@ export interface Config {
   port: number;
   plaidClientId: string;
   plaidSecret: string;
-  plaidEnv: 'sandbox' | 'production';
+  /** Secret for Plaid's production environment. Optional: without it production environments cannot link banks yet. */
+  plaidProductionSecret: string;
   sessionSecret: string;
   appPasswordHash: string;
   bootstrapAdminUsername: string;
@@ -32,14 +33,13 @@ const clean = (v: string | undefined): string | undefined => {
 export function loadConfig(env: Env = process.env): Config {
   const nodeEnv = env.NODE_ENV || 'development';
   const isProduction = nodeEnv === 'production';
-  const plaidEnv = env.PLAID_ENV === 'production' ? 'production' : 'sandbox';
   return {
     nodeEnv,
     isProduction,
     port: Number(env.PORT) || 8080,
-    plaidClientId: env.PLAID_CLIENT_ID ?? '',
-    plaidSecret: env.PLAID_SECRET ?? '',
-    plaidEnv,
+    plaidClientId: (env.PLAID_CLIENT_ID ?? '').trim(),
+    plaidSecret: (env.PLAID_SECRET ?? '').trim(),
+    plaidProductionSecret: (env.PLAID_PRODUCTION_SECRET ?? '').trim(),
     // In dev an ephemeral secret is fine (sessions die on restart).
     sessionSecret: env.SESSION_SECRET || (isProduction ? '' : randomBytes(32).toString('hex')),
     appPasswordHash: (env.APP_PASSWORD_HASH ?? '').trim(),

@@ -2,9 +2,9 @@ import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, ApiError, errMsg } from '../api';
 import { usePlatformEnvs } from '../hooks';
-import type { PlatformEnv } from '../types';
+import type { PlaidMode, PlatformEnv } from '../types';
 import { Sheet } from './Sheet';
-import { ErrorBanner, Loading, Skeleton } from './bits';
+import { ErrorBanner, Loading, Skeleton, TestBadge } from './bits';
 import { CopyButton, generateTempPassword } from './authBits';
 
 type View =
@@ -33,7 +33,9 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
   const [username, setUsername] = useState('');
   const [name, setName] = useState('');
   const [rename, setRename] = useState('');
+  const [mode, setMode] = useState<PlaidMode>('production');
   const envs = q.data?.environments ?? [];
+  const productionAvailable = q.data?.productionAvailable !== false;
   const find = (id: string) => envs.find((e) => e.id === id);
   const refresh = () => qc.invalidateQueries({ queryKey: ['platform-envs'] });
   const go = (v: View) => { setErr(null); setView(v); };
@@ -49,6 +51,16 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
   const u = username.trim().toLowerCase();
   const adminOk = USERNAME_RE.test(u) && name.trim().length > 0;
   const adminBad = u && !USERNAME_RE.test(u) ? 'Username: 3 to 32 characters, a-z 0-9 . _ -' : null;
+
+  const modeToggle = (value: PlaidMode, onPick: (m: PlaidMode) => void, label: string) => (
+    <div className="seg" role="group" aria-label={label}>
+      <button type="button" aria-pressed={value === 'sandbox'} onClick={() => onPick('sandbox')}>Test (sandbox)</button>
+      <button type="button" aria-pressed={value === 'production'} onClick={() => onPick('production')}>Production</button>
+    </div>
+  );
+  const modeHint = (m: PlaidMode) => (m === 'sandbox'
+    ? "Fake banks from Plaid's sandbox, for trying things out. Marked with a Test badge."
+    : productionAvailable ? 'Real banks. Use this for an actual household.' : "Real banks. Bank linking isn't available until the production Plaid secret is configured on the server; the environment can be created now.");
 
   const adminFields = (
     <>
@@ -76,16 +88,16 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
       {q.isError && <ErrorBanner message="Couldn't load environments." onRetry={() => q.refetch()} />}
       <div>
         {envs.map((e) => (
-          <button key={e.id} className="row" style={rowBtn} onClick={() => { setRename(e.name); go({ k: 'env', id: e.id }); }}>
+          <button key={e.id} className="row" style={rowBtn} onClick={() => { setRename(e.name); setMode(e.plaidMode); go({ k: 'env', id: e.id }); }}>
             <span className="row-mid">
-              <span className="row-title">{e.name}</span>
+              <span className="row-title">{e.name}{e.plaidMode === 'sandbox' && <TestBadge />}</span>
               <span className="row-sub">{people(e.memberCount)} · {adminsText(e)}</span>
             </span>
           </button>
         ))}
       </div>
       <p className="hint">You manage which households exist and who runs them. You cannot see any household&apos;s finances unless you are a member of it.</p>
-      <button className="btn-gold" onClick={() => { setEnvName(''); setUsername(''); setName(''); go({ k: 'new' }); }}>New environment</button>
+      <button className="btn-gold" onClick={() => { setEnvName(''); setUsername(''); setName(''); setMode('production'); go({ k: 'new' }); }}>New environment</button>
     </>
   );
 
@@ -96,7 +108,7 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
       const password = generateTempPassword();
       void run(async () => {
         const res = await api<{ existing: boolean; environment: { name: string } }>('/api/platform/environments', {
-          method: 'POST', body: { name: envName.trim(), admin: { username: u, displayName: name.trim(), temporaryPassword: password } },
+          method: 'POST', body: { name: envName.trim(), plaidMode: mode, admin: { username: u, displayName: name.trim(), temporaryPassword: password } },
         });
         await refresh();
         go(res.existing ? { k: 'existing', envName: res.environment.name, name: name.trim(), username: u } : { k: 'password', envName: res.environment.name, name: name.trim(), username: u, password });
@@ -106,6 +118,9 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
         <span className="sr-only">Environment name</span>
         <input className="field" autoComplete="off" maxLength={60} placeholder="Environment name (e.g. The Parents)" value={envName} onChange={(e) => setEnvName(e.target.value)} data-autofocus />
       </label>
+      <span className="label">Bank connections</span>
+      {modeToggle(mode, setMode, 'Plaid mode')}
+      <p className="hint">{modeHint(mode)} You can change this later only while no banks are linked.</p>
       <span className="label">First admin</span>
       {adminFields}
       <p className="hint">They manage this household&apos;s people. A temporary password is generated; if the username already has an account they are added without changing their sign-in.</p>
@@ -128,6 +143,21 @@ export function PlatformEnvsSheet({ onClose }: { onClose: () => void }) {
         </label>
         <button className="btn-gold" type="submit" disabled={busy || !rename.trim() || rename.trim() === e.name}>{busy ? 'Saving…' : 'Rename'}</button>
       </form>
+      <div className="stack" style={{ gap: 8 }}>
+        <span className="label">Bank connections</span>
+        {e.hasItems ? (
+          <p className="hint">{e.plaidMode === 'sandbox' ? 'Test (sandbox)' : 'Production'}. The mode can&apos;t change while banks are linked; remove them in the environment first.</p>
+        ) : (
+          <>
+            {modeToggle(mode, setMode, 'Plaid mode')}
+            <p className="hint">{modeHint(mode)}</p>
+            <button className="btn-ghost" disabled={busy || mode === e.plaidMode}
+              onClick={() => run(async () => { await api(`/api/platform/environments/${e.id}`, { method: 'PATCH', body: { plaidMode: mode } }); await refresh(); })}>
+              {busy ? 'Saving…' : 'Save mode'}
+            </button>
+          </>
+        )}
+      </div>
       <div>
         <div className="row" style={{ borderTop: 0 }}><span className="row-mid"><span className="row-title">{people(e.memberCount)}</span><span className="row-sub">{adminsText(e)}</span></span></div>
         {e.admins.length === 0 && (

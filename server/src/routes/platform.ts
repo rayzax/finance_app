@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { audit } from '../lib/audit';
 import { hashPassword, type AuthMiddleware } from '../lib/auth';
 import { countEnvItems } from '../lib/envRepo';
-import { ENV_NAME_MAX, type EnvironmentStore } from '../lib/environments';
+import { ENV_NAME_MAX, envPlaidMode, setEnvPlaidMode, type EnvironmentStore } from '../lib/environments';
+import { plaidConfigured } from '../lib/plaid';
 import { addMemberToEnv } from '../lib/members';
 import { checkPasswordPolicy, policyErrorBody } from '../lib/passwordPolicy';
 import { normalizeUsername, USERNAME_RE, type StoredUser, type UserStore } from '../lib/users';
@@ -19,6 +20,7 @@ export interface PlatformRouterDeps {
 }
 
 const envName = z.string().trim().min(1).max(ENV_NAME_MAX);
+const plaidMode = z.enum(['sandbox', 'production']);
 const firstAdmin = z.object({
   username: z.string().transform(normalizeUsername).pipe(z.string().regex(USERNAME_RE)),
   displayName: z.string().trim().min(1).max(60),
@@ -42,21 +44,24 @@ export function platformRouter(deps: PlatformRouterDeps): Router {
 
   const summarize = async (users: StoredUser[]) => {
     const envs = await envStore.list();
+    const withItems = new Set<string>();
+    for (const e of envs) if ((await countEnvItems(e.id)) > 0) withItems.add(e.id);
     return envs.map((e) => {
       const members = users.filter((u) => u.memberships[e.id]);
       return {
         id: e.id, name: e.name, createdAt: e.createdAt, memberCount: members.length,
+        plaidMode: envPlaidMode(e), hasItems: withItems.has(e.id),
         admins: members.filter((u) => u.memberships[e.id] === 'admin').map((u) => ({ id: u.id, displayName: u.displayName, username: u.username })),
       };
     });
   };
 
   r.get('/environments', async (_req, res) => {
-    res.json({ environments: await summarize(await store.list()) });
+    res.json({ environments: await summarize(await store.list()), productionAvailable: plaidConfigured('production') });
   });
 
   r.post('/environments', async (req, res) => {
-    const body = parseBody(z.object({ name: envName, admin: firstAdmin }).strict(), req, res);
+    const body = parseBody(z.object({ name: envName, plaidMode: plaidMode.default('production'), admin: firstAdmin }).strict(), req, res);
     if (!body) return;
     // Validate everything that can fail BEFORE creating the environment, so a bad request leaves nothing behind.
     const existing = await store.getByUsername(body.admin.username);
@@ -65,7 +70,7 @@ export function platformRouter(deps: PlatformRouterDeps): Router {
       const v = checkPasswordPolicy(body.admin.temporaryPassword, { username: body.admin.username, displayName: body.admin.displayName });
       if (!v.ok) return void res.status(400).json(policyErrorBody(v));
     }
-    const env = await envStore.create(body.name, req.user!.id, new Date(now()));
+    const env = await envStore.create(body.name, req.user!.id, new Date(now()), undefined, body.plaidMode);
     const out = await addMemberToEnv({ store, now, bcryptCost: deps.bcryptCost }, {
       envId: env.id, username: body.admin.username, displayName: body.admin.displayName, role: 'admin',
       temporaryPassword: body.admin.temporaryPassword, createdBy: req.user!.id,
@@ -75,10 +80,10 @@ export function platformRouter(deps: PlatformRouterDeps): Router {
       return void res.status(out.status).json(out.body);
     }
     mw.invalidate(out.user.id);
-    audit('env_created', { ...actor(req), envId: env.id, envName: env.name });
+    audit('env_created', { ...actor(req), envId: env.id, envName: env.name, changes: [`plaidMode:${body.plaidMode}`] });
     if (out.created) audit('user_created', { ...actor(req), userId: out.user.id, username: out.user.username, envId: env.id, changes: ['role:admin'] });
     audit('membership_added', { ...actor(req), userId: out.user.id, username: out.user.username, envId: env.id, envName: env.name, changes: ['role:admin', out.created ? 'new_account' : 'existing_account'] });
-    res.status(201).json({ environment: { id: env.id, name: env.name }, admin: { id: out.user.id, username: out.user.username, displayName: out.user.displayName }, existing: !out.created });
+    res.status(201).json({ environment: { id: env.id, name: env.name, plaidMode: body.plaidMode }, admin: { id: out.user.id, username: out.user.username, displayName: out.user.displayName }, existing: !out.created });
   });
 
   r.post('/environments/:id/admins', async (req, res) => {
@@ -103,14 +108,31 @@ export function platformRouter(deps: PlatformRouterDeps): Router {
   });
 
   r.patch('/environments/:id', async (req, res) => {
-    const body = parseBody(z.object({ name: envName }).strict(), req, res);
+    const body = parseBody(z.object({ name: envName.optional(), plaidMode: plaidMode.optional() }).strict()
+      .refine((b) => b.name !== undefined || b.plaidMode !== undefined), req, res);
     if (!body) return;
     const id = String(req.params.id);
-    const before = await envStore.get(id);
-    const env = before && (await envStore.update(id, { name: body.name }));
+    let env = await envStore.get(id);
     if (!env) return void res.status(404).json({ error: 'Not found' });
-    audit('env_renamed', { ...actor(req), envId: id, envName: env.name, changes: [`from:${before!.name}`] });
-    res.json({ id, name: env.name });
+    // The mode can change only while the environment has no linked institutions (they live in one Plaid environment).
+    if (body.plaidMode) {
+      const out = await setEnvPlaidMode(envStore, id, body.plaidMode);
+      if (!out.ok) {
+        return void (out.reason === 'not_found'
+          ? res.status(404).json({ error: 'Not found' })
+          : res.status(409).json({ error: 'Remove the linked institutions before changing the Plaid mode' }));
+      }
+      if (out.changed) audit('env_mode_changed', { ...actor(req), envId: id, envName: env.name, changes: [`plaidMode:${envPlaidMode(env)}->${body.plaidMode}`] });
+      env = out.env;
+    }
+    if (body.name !== undefined) {
+      const before = env;
+      const renamed = await envStore.update(id, { name: body.name });
+      if (!renamed) return void res.status(404).json({ error: 'Not found' });
+      env = renamed;
+      audit('env_renamed', { ...actor(req), envId: id, envName: env.name, changes: [`from:${before.name}`] });
+    }
+    res.json({ id, name: env.name, plaidMode: envPlaidMode(env) });
   });
 
   r.delete('/environments/:id', async (req, res) => {

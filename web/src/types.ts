@@ -164,7 +164,9 @@ export interface AuthUser {
   envId: string | null;
   role: Role | null;
 }
-export interface EnvSummary { id: string; name: string; role: Role }
+export type PlaidMode = 'sandbox' | 'production';
+/** `plaidAvailable`: the server has Plaid credentials for this environment's mode (production needs its own secret). */
+export interface EnvSummary { id: string; name: string; role: Role; plaidMode: PlaidMode; plaidAvailable: boolean }
 export interface Me {
   authenticated: true; user: AuthUser; mustChangePassword: boolean;
   environment: EnvSummary | null; environments: EnvSummary[];
@@ -177,5 +179,6 @@ export interface Person {
 }
 export interface PlatformEnv {
   id: string; name: string; createdAt: string; memberCount: number;
+  plaidMode: PlaidMode; hasItems: boolean;
   admins: { id: string; displayName: string; username: string }[];
 }

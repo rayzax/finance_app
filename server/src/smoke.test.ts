@@ -32,7 +32,7 @@ describe('smoke', () => {
         .setProtectedHeader({ alg: 'ES256', kid: 'k1' }).setIssuedAt(iat).sign(privateKey);
     const now = 1_700_000_000;
     const v = createWebhookVerifier({ getKey: async () => jwk, now: () => now });
-    await expect(v(body, await sign(now))).resolves.toBeUndefined();
+    await expect(v(body, await sign(now))).resolves.toBe('sandbox');
     await expect(v(body, await sign(now - 400))).rejects.toThrow();
     await expect(v(Buffer.from('{"a":2}'), await sign(now))).rejects.toThrow();
   });

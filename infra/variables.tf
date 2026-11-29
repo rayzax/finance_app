@@ -15,15 +15,10 @@ variable "firestore_location" {
   default     = "nam5"
 }
 
-variable "plaid_env" {
-  description = "Plaid environment: sandbox or production."
-  type        = string
-  default     = "sandbox"
-
-  validation {
-    condition     = contains(["sandbox", "production"], var.plaid_env)
-    error_message = "plaid_env must be \"sandbox\" or \"production\"."
-  }
+variable "plaid_production_secret_enabled" {
+  description = "Mount the optional plaid-production-secret into Cloud Run as PLAID_PRODUCTION_SECRET. The deploy workflow sets this to true only once that secret has a version (Cloud Run cannot start a revision that references a secret with none). While false, production environments show \"bank linking isn't available yet\"."
+  type        = bool
+  default     = false
 }
 
 variable "app_domain" {

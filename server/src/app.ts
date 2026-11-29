@@ -90,12 +90,12 @@ export function createApp(deps: AppDeps = {}): express.Express {
   // Everything below is per environment: requireEnv sets req.repo, the only door to finance data.
   app.use('/api', mw.requireEnv);
   app.use('/api/users', mw.requireEnvAdmin, usersRouter({ store, envStore, mw, now, bcryptCost: deps.bcryptCost }));
-  app.use('/api/plaid', plaidRouter());
+  app.use('/api/plaid', plaidRouter(envStore));
   app.use('/api', syncRouter());
   app.use('/api', dataRouter());
   app.use('/api', recurringCostsRouter());
   app.use('/api', goalsRouter());
-  if (!cfg.isProduction) app.use('/api/dev', devRouter());
+  if (!cfg.isProduction) app.use('/api/dev', devRouter(envStore));
 
   app.use('/api', (_req, res) => { res.status(404).json({ error: 'Not found' }); });
 

@@ -1,4 +1,4 @@
-import { Router, raw } from 'express';
+import { Router, raw, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { CountryCode, Products } from 'plaid';
 import { z } from 'zod';
@@ -6,7 +6,8 @@ import type { ItemDoc } from '../lib/db';
 import { EnvRepo, findItemAnyEnv } from '../lib/envRepo';
 import { decryptToken, encryptToken } from '../lib/crypto';
 import { getConfig } from '../lib/config';
-import { plaid, logPlaidError, redactPlaidError } from '../lib/plaid';
+import { envPlaidMode, type EnvironmentStore } from '../lib/environments';
+import { modeOrSandbox, plaid, plaidConfigured, PlaidNotConfiguredError, plaidErrorCode, logPlaidError, redactPlaidError, type PlaidMode } from '../lib/plaid';
 import { syncItem } from '../lib/sync';
 import { cachedKeyFetcher, createWebhookVerifier, WebhookVerifyError, type KeyFetcher } from '../lib/webhookVerify';
 import { parseBody } from './util';
@@ -17,18 +18,20 @@ const exchangeSchema = z.object({
   institution: z.object({ institution_id: z.string().max(100).optional().nullable(), name: z.string().max(200) }),
 });
 
-const plaidKeyFetcher: KeyFetcher = async (kid) => {
-  const res = await plaid().webhookVerificationKeyGet({ key_id: kid });
+const plaidKeyFetcher: KeyFetcher = async (kid, mode) => {
+  // Throws (so the verifier skips this mode) for an unknown kid or when the mode has no credentials.
+  const res = await plaid(mode).webhookVerificationKeyGet({ key_id: kid });
   return res.data.key as any;
 };
 
 /** Creates an item from a Plaid public_token: exchange, encrypt, store, initial sync. */
-export async function createItemFromPublicToken(repo: EnvRepo, publicToken: string, institution: { institution_id?: string | null; name: string }): Promise<string> {
-  const ex = await plaid().itemPublicTokenExchange({ public_token: publicToken });
+export async function createItemFromPublicToken(repo: EnvRepo, publicToken: string, institution: { institution_id?: string | null; name: string }, mode: PlaidMode): Promise<string> {
+  const ex = await plaid(mode).itemPublicTokenExchange({ public_token: publicToken });
   const itemId = ex.data.item_id;
   const doc: Omit<ItemDoc, 'envId'> = {
     institutionId: institution.institution_id ?? undefined,
     institutionName: institution.name,
+    plaidMode: mode, // authoritative for this item from now on (sync, removal, webhooks)
     accessTokenEnc: await encryptToken(ex.data.access_token),
     cursor: null,
     status: 'ok',
@@ -42,9 +45,21 @@ export async function createItemFromPublicToken(repo: EnvRepo, publicToken: stri
   return itemId;
 }
 
+/**
+ * Plaid answers 400 INVALID_FIELD ("OAuth redirect URI must be configured in the developer dashboard") when the
+ * redirect_uri is not in the dashboard's allowed list. Only that case falls back to a token without redirect_uri.
+ */
+function isRedirectUriRejection(e: unknown): boolean {
+  const data = (e as any)?.response?.data;
+  const code = plaidErrorCode(e);
+  return (code === 'INVALID_FIELD' || code === 'INVALID_FIELDS') && /redirect/i.test(String(data?.error_message ?? ''));
+}
+
 /** Protected plaid routes (session + CSRF header applied by the caller). */
-export function plaidRouter(): Router {
+export function plaidRouter(envStore: EnvironmentStore): Router {
   const r = Router();
+  const activeMode = async (envId: string) => envPlaidMode(await envStore.get(envId));
+  const unavailable = (res: Response) => res.status(503).json({ error: 'bank_linking_unavailable' });
 
   r.post('/link-token', async (req, res) => {
     const body = parseBody(linkTokenSchema, req, res);
@@ -57,27 +72,41 @@ export function plaidRouter(): Router {
       country_codes: [CountryCode.Us],
       ...(cfg.publicUrl ? { webhook: `${cfg.publicUrl}/api/plaid/webhook` } : {}),
     };
+    // OAuth banks send the user back here (the web app's /oauth-return re-opens Link). Must also be allowed in the Plaid dashboard.
+    const redirect = cfg.publicUrl ? { redirect_uri: `${cfg.publicUrl}/oauth-return` } : {};
     try {
+      let mode: PlaidMode;
+      let extra: Record<string, unknown>;
+      let after: (() => Promise<unknown>) | undefined;
       if (body.itemId) {
         const item = await req.repo!.items.get(body.itemId);
         if (!item) { res.status(404).json({ error: 'Item not found' }); return; }
-        const r2 = await plaid().linkTokenCreate({
-          ...base,
+        mode = modeOrSandbox(item); // an item is only ever reachable through the Plaid environment that holds it
+        if (!plaidConfigured(mode)) return void unavailable(res);
+        extra = {
           access_token: await decryptToken(item.accessTokenEnc),
           ...(item.newAccountsAvailable ? { update: { account_selection_enabled: true } } : {}),
-        });
+        };
         // The user is acting on the "new accounts" prompt; clear the flag.
-        if (item.newAccountsAvailable) await req.repo!.items.merge(body.itemId, { newAccountsAvailable: false });
-        res.json({ link_token: r2.data.link_token });
-        return;
+        if (item.newAccountsAvailable) after = () => req.repo!.items.merge(body.itemId!, { newAccountsAvailable: false });
+      } else {
+        mode = await activeMode(req.repo!.envId);
+        if (!plaidConfigured(mode)) return void unavailable(res);
+        extra = { products: [Products.Transactions], transactions: { days_requested: 730 } };
       }
-      const r2 = await plaid().linkTokenCreate({
-        ...base,
-        products: [Products.Transactions],
-        transactions: { days_requested: 730 },
-      });
+      let r2;
+      try {
+        r2 = await plaid(mode).linkTokenCreate({ ...base, ...redirect, ...extra });
+      } catch (e) {
+        // A redirect_uri that is not (yet) registered in the Plaid dashboard must not break linking of ordinary banks.
+        if (!cfg.publicUrl || !isRedirectUriRejection(e)) throw e;
+        console.warn(`[plaid] link-token rejected with redirect_uri ${redirect.redirect_uri}; retrying without it (OAuth banks will not work until it is registered in the Plaid dashboard)`);
+        r2 = await plaid(mode).linkTokenCreate({ ...base, ...extra });
+      }
+      if (after) await after();
       res.json({ link_token: r2.data.link_token });
     } catch (e) {
+      if (e instanceof PlaidNotConfiguredError) return void unavailable(res);
       logPlaidError('link-token', e);
       res.status(502).json({ error: 'Could not create link token' });
     }
@@ -87,9 +116,12 @@ export function plaidRouter(): Router {
     const body = parseBody(exchangeSchema, req, res);
     if (!body) return;
     try {
-      const itemId = await createItemFromPublicToken(req.repo!, body.public_token, body.institution);
+      const mode = await activeMode(req.repo!.envId);
+      if (!plaidConfigured(mode)) return void unavailable(res);
+      const itemId = await createItemFromPublicToken(req.repo!, body.public_token, body.institution, mode);
       res.json({ ok: true, itemId });
     } catch (e) {
+      if (e instanceof PlaidNotConfiguredError) return void unavailable(res);
       logPlaidError('exchange', e);
       res.status(502).json({ error: 'Could not link account' });
     }
@@ -110,8 +142,9 @@ export function webhookRouter(deps: WebhookDeps = {}): Router {
   const limiter = rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests' } });
 
   r.post('/webhook', limiter, raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+    let verifiedMode: PlaidMode;
     try {
-      await verify(req.body as Buffer, req.get('Plaid-Verification'));
+      verifiedMode = await verify(req.body as Buffer, req.get('Plaid-Verification'));
     } catch (e) {
       if (!(e instanceof WebhookVerifyError)) console.error('[webhook] verify error', redactPlaidError(e));
       res.status(401).json({ error: 'Invalid webhook' });
@@ -124,7 +157,17 @@ export function webhookRouter(deps: WebhookDeps = {}): Router {
     if (!itemId) { res.json({ ok: true }); return; }
 
     try {
-      const work = handleWebhook(payload, itemId, doSync);
+      // Only now (signature, age and body hash all verified) is the body trusted. The item must live in the very Plaid
+      // environment that signed this webhook: its stored plaidMode is authoritative, so a sandbox-signed webhook can
+      // never drive a production item, nor the reverse.
+      const found = await findItemAnyEnv(itemId);
+      if (!found) { res.json({ ok: true }); return; }
+      if (modeOrSandbox(found.item) !== verifiedMode) {
+        console.error(`[webhook] rejected: signed by Plaid ${verifiedMode} but the item belongs to ${modeOrSandbox(found.item)}`);
+        res.status(401).json({ error: 'Invalid webhook' });
+        return;
+      }
+      const work = handleWebhook(payload, found.envId, itemId, doSync);
       // Respond within Plaid's window, but give short work a chance to finish first
       // (Cloud Run may throttle CPU after the response is sent).
       await Promise.race([work, new Promise((r2) => setTimeout(r2, 8000))]);
@@ -137,11 +180,9 @@ export function webhookRouter(deps: WebhookDeps = {}): Router {
   return r;
 }
 
-async function handleWebhook(p: any, itemId: string, doSync: (id: string) => Promise<unknown>): Promise<void> {
+async function handleWebhook(p: any, envId: string, itemId: string, doSync: (id: string) => Promise<unknown>): Promise<void> {
   // No session here: the environment is whatever the stored item says.
-  const found = await findItemAnyEnv(itemId);
-  if (!found) return;
-  const items = new EnvRepo(found.envId).items;
+  const items = new EnvRepo(envId).items;
   const type = p.webhook_type;
   const code = p.webhook_code;
   if (type === 'TRANSACTIONS' && code === 'SYNC_UPDATES_AVAILABLE') {

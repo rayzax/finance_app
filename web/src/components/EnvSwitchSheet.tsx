@@ -3,7 +3,7 @@ import { errMsg } from '../api';
 import { useMe, useSwitchEnvironment } from '../hooks';
 import { Ico } from '../icons';
 import { Sheet } from './Sheet';
-import { ErrorBanner } from './bits';
+import { ErrorBanner, TestBadge } from './bits';
 
 /** Pick the active environment (shown only to people who belong to more than one). */
 export function EnvSwitchSheet({ onClose }: { onClose: () => void }) {
@@ -27,7 +27,7 @@ export function EnvSwitchSheet({ onClose }: { onClose: () => void }) {
           <button key={e.id} className="row" role="radio" aria-checked={e.id === current} disabled={sw.isPending}
             style={{ background: 'transparent', border: 0, borderTop: '1px solid var(--line-soft)', textAlign: 'left' }} onClick={() => pick(e.id)}>
             <span className="row-mid">
-              <span className="row-title">{e.name}</span>
+              <span className="row-title">{e.name}{e.plaidMode === 'sandbox' && <TestBadge />}</span>
               <span className="row-sub">{e.role === 'admin' ? 'Admin' : 'Member'}</span>
             </span>
             <span style={{ color: 'var(--gold)', width: 18, height: 18 }}>{e.id === current && <Ico name="check" size={18} sw={2.2} />}</span>

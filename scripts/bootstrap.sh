@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time (idempotent) bootstrap of a GCP project for Reserve deploys.
 # Usage: scripts/bootstrap.sh <PROJECT_ID> <github_owner/repo> [region]
-# Optional env: APP_DOMAIN (custom domain), PLAID_ENV (default sandbox)
+# Optional env: APP_DOMAIN (custom domain)
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
@@ -107,17 +107,11 @@ if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     gh variable set "$k" --repo "$REPO" --body "${VARS[$k]}"
     echo "set $k"
   done
-  # Do not clobber an existing PLAID_ENV (it may already be "production").
-  if ! gh variable get PLAID_ENV --repo "$REPO" >/dev/null 2>&1; then
-    gh variable set PLAID_ENV --repo "$REPO" --body "${PLAID_ENV:-sandbox}"
-    echo "set PLAID_ENV"
-  fi
   [[ -n "${APP_DOMAIN:-}" ]] || echo "(APP_DOMAIN not set; optional. Re-run with APP_DOMAIN=reserve.example.com to add one.)"
 else
   echo "gh not available or not logged in. Add these repository variables manually"
   echo "(Settings > Secrets and variables > Actions > Variables):"
   for k in "${!VARS[@]}"; do echo "  ${k}=${VARS[$k]}"; done
-  echo "  PLAID_ENV=${PLAID_ENV:-sandbox}"
   echo "  APP_DOMAIN=<optional custom domain>"
 fi
 

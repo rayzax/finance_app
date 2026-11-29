@@ -40,10 +40,6 @@ resource "google_cloud_run_v2_service" "reserve" {
         value = "production"
       }
       env {
-        name  = "PLAID_ENV"
-        value = var.plaid_env
-      }
-      env {
         name  = "FIRESTORE_DATABASE"
         value = google_firestore_database.finance.name
       }
@@ -73,7 +69,7 @@ resource "google_cloud_run_v2_service" "reserve" {
       }
 
       dynamic "env" {
-        for_each = local.runtime_secrets
+        for_each = local.mounted_secrets
         content {
           name = env.key
           value_source {

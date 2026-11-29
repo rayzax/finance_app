@@ -61,16 +61,17 @@ POST /api/dev/seed (non-production only, session required) → {ok:true, itemId}
 
 ## Accounts and MFA
 
-Shared household data: the finance collections are not scoped by user. Roles are `admin` and `member`; only admins use `/api/users`. TOTP is required for every account. Firestore: `users/{userId}` and `usernames/{username}` → `{userId}` (uniqueness, written in one transaction). User fields: username, displayName, initials, passwordHash (bcrypt 12), role, totpSecretEnc (`kms:`/`dev:` ciphertext), totpPendingEnc (enrollment in progress), totpEnabled, totpLastStep, recoveryCodes (HMAC-SHA256 hex under a key derived from SESSION_SECRET with label `recovery-codes`, single-use; rotating SESSION_SECRET therefore invalidates unused recovery codes), mustChangePassword, sessionVersion, disabled, failedLogins, failedWindowStart, lockedUntil, createdAt, createdBy, lastLoginAt.
+Finance data belongs to an **environment** (a household), see "Environments" below; inside one, everyone sees the same data. A user has a role (`admin`|`member`) per environment they belong to, and `/api/users` is for admins of the active environment. TOTP is required for every account. Firestore: `users/{userId}` and `usernames/{username}` → `{userId}` (uniqueness, written in one transaction). User fields: username, displayName, initials, passwordHash (bcrypt 12; new hashes are `bcrypt-sha256$` + bcrypt of base64(SHA-256(NFKC password)) so nothing past 72 bytes is truncated; older plain-bcrypt hashes still verify), memberships (`{envId: 'admin'|'member'}`), platformOwner, lastEnvId, (legacy `role`, read only by the migration), totpSecretEnc (`kms:`/`dev:` ciphertext), totpPendingEnc (enrollment in progress), totpEnabled, totpLastStep, recoveryCodes (HMAC-SHA256 hex under a key derived from SESSION_SECRET with label `recovery-codes`, single-use; rotating SESSION_SECRET therefore invalidates unused recovery codes), mustChangePassword, sessionVersion, disabled, failedLogins, failedWindowStart, lockedUntil, createdAt, createdBy, lastLoginAt.
 
 Cookies (all `httpOnly; SameSite=Strict; Path=/`, `Secure` in production):
 - `reserve_pending`: 5 min, HS256 JWT `{sub, sv, stage:'mfa'|'enroll'|'change_password', typ:'pending', aud:'reserve:pending', jti}`. Only `/api/auth/mfa*` and `/api/auth/password` read it.
 - `reserve_session`: 30 days, `{sub:userId, sv, typ:'session', aud:'reserve:session', jti}`. The two token kinds use different keys derived from `SESSION_SECRET` (HMAC with a purpose label), so neither verifies as the other.
-- `requireSession` loads the user (in-memory cache, 30 s, dropped on writes made through this instance) and rejects with 401 when the user is missing or disabled, `sv` differs from `sessionVersion`, or `totpEnabled` is false. It sets `req.user = {id, username, displayName, initials, role}`.
+- `requireSession` loads the user (in-memory cache, 30 s, dropped on writes made through this instance) and rejects with 401 when the user is missing or disabled, `sv` differs from `sessionVersion`, or `totpEnabled` is false. It sets `req.user = {id, username, displayName, initials, platformOwner, envId, role}` (`envId`/`role` = the session's active environment, or null/null) and `req.envId`. The session token carries `env` (a preference): the active environment is that one if the user is still a member, else `lastEnvId`, else their only (or first) membership, else none.
 
 ```ts
-type AuthUser = { id; username; displayName; initials; role: 'admin'|'member' };
-type PublicUser = { id; username; displayName; role; totpEnabled: boolean; disabled: boolean; lastLoginAt: string|null; createdAt: string };
+type AuthUser = { id; username; displayName; initials; platformOwner: boolean; envId: string|null; role: 'admin'|'member'|null };
+type EnvSummary = { id; name; role: 'admin'|'member' };
+type PublicUser = { id; username; displayName; role /* in the active env */; totpEnabled: boolean; disabled: boolean; lastLoginAt: string|null; createdAt: string; otherEnvironments: number };
 
 POST /api/auth/login {username, password} → 200 {next:'mfa'|'enroll'|'change_password'} + reserve_pending
      // 'change_password' when mustChangePassword and no TOTP yet: the temporary password must be replaced BEFORE enrolling
@@ -84,7 +85,7 @@ POST /api/auth/mfa/enable {code} → 200 {ok:true, recoveryCodes:string[10] /* s
      // from 'enroll' it also sets reserve_session and clears pending | 401 {error:"Invalid code"} | 409 if setup was not called
 GET  /api/auth/me → 200 {authenticated:true, user:AuthUser, mustChangePassword} | 401
 PATCH /api/auth/me {displayName /* 1-60, trimmed */} → same shape as GET (session; initials recomputed: first letters of the first and last words, or the first two letters of a single word)
-POST /api/auth/password {currentPassword, newPassword /* 12-72 bytes */} → {ok:true}   // full session: bumps sessionVersion, re-issues this session
+POST /api/auth/password {currentPassword, newPassword /* password policy, see below */} → {ok:true}   // full session: bumps sessionVersion, re-issues this session
      // with a pending 'change_password' token (needs the temporary password): → {ok:true, next:'enroll'} + a fresh pending 'enroll' cookie, no session
 POST /api/auth/recovery-codes {code /* current TOTP */} → {recoveryCodes:string[10]}    // replaces the old set; blocked while mustChangePassword
 POST /api/auth/logout → {ok:true}   // clears both cookies
@@ -94,23 +95,53 @@ POST /api/auth/logout → {ok:true}   // clears both cookies
 - A temporary password (new user or admin reset) never lets anyone enroll a factor: a user with `mustChangePassword` and no TOTP gets stage `change_password`; `enroll` tokens are refused while `mustChangePassword` is set. So an admin who knows the temporary password cannot pre-enroll an authenticator. The bootstrap admin (own password) goes straight to `enroll`. A user who already has TOTP (admin password reset) answers MFA first and then meets the in-session `password_change_required` gate.
 - Enrollment: `setup` stores the new secret encrypted as pending only. An `enroll` token can never replace an enabled factor.
 
-### Users (admin only: 401 without a session, 403 for a member)
+### Users (admin of the ACTIVE environment: 401 without a session, 403 for a member, 403 `no_environment` without one)
 ```ts
-GET    /api/users → {users: PublicUser[]}
-POST   /api/users {username /* 3-32 of [a-z0-9._-], lowercased */, displayName /* 1-60 */, role, temporaryPassword /* 12-72 bytes */} → 201 PublicUser | 409 {error:"That username is taken"}
-         // mustChangePassword=true, totpEnabled=false: at first sign-in the person changes the password, then enrolls
-PATCH  /api/users/:id {displayName?, role?, disabled?} → PublicUser | 404      // disabling bumps sessionVersion
-POST   /api/users/:id/reset-password {temporaryPassword} → {ok:true}          // mustChangePassword, bumps sessionVersion, clears lockout
-POST   /api/users/:id/reset-mfa → {ok:true}                                   // clears TOTP + recovery codes, bumps sessionVersion
-DELETE /api/users/:id → {ok:true} | 404
+GET    /api/users → {users: PublicUser[]}                       // members of the active environment only
+POST   /api/users {username /* 3-32 of [a-z0-9._-], lowercased */, displayName /* 1-60 */, role, temporaryPassword? /* policy-compliant; required for a new account */}
+         → 201 PublicUser & {existing: boolean} | 409 (already in this environment) | 400 {error, reasons}
+         // new username: creates the account (mustChangePassword, no TOTP). Existing username (e.g. from another household): only the membership is added; their password, MFA and name are untouched and temporaryPassword is ignored.
+PATCH  /api/users/:id {displayName?, role?} → PublicUser | 404 | 403     // role is per environment; displayName only for people in a single environment
+POST   /api/users/:id/reset-password {temporaryPassword} → {ok:true}     // mustChangePassword, bumps sessionVersion, clears lockout
+POST   /api/users/:id/reset-mfa → {ok:true}                              // clears TOTP + recovery codes, bumps sessionVersion
+DELETE /api/users/:id → {ok:true} | 404                                  // removes the membership only; the account and other memberships stay
 ```
-Guards (400 `{error}`; checked inside the write transaction): an admin cannot delete, disable or demote themselves, and the last active admin cannot be deleted, disabled or demoted. Responses are an allow-list: never `passwordHash`, `totpSecretEnc`, `totpPendingEnc` or `recoveryCodes`.
+Every target must belong to the active environment, else 404. **Reset password / MFA is refused with 403 for anyone who belongs to more than one environment** (they have one set of credentials shared by households; only the platform owner may reset them, below). Env admins cannot disable accounts.
+Guards (400 `{error}`; checked inside the write transaction): an admin cannot remove or demote themselves, and the last active admin of the environment cannot be removed or demoted. Responses are an allow-list: never `passwordHash`, `totpSecretEnc`, `totpPendingEnc` or `recoveryCodes`.
+
+## Environments (multi-household tenancy)
+
+Collections: `environments/{envId}` `{name, createdAt, createdBy, migration?}`. Membership lives on the user (`memberships`). Every finance collection (items, accounts, transactions, merchantRules, snapshots, recurring, settings, recurringCosts, goals) carries `envId`.
+- **Isolation is structural**: route and sync code only reaches finance data through `EnvRepo` (`server/src/lib/envRepo.ts`): every query is `where envId == <session env>`, every write stamps `envId` and refuses to overwrite another environment's document, every by-id read verifies `envId` (404 otherwise). Collections keyed by something not globally unique use ids `<envId>__<key>`: `snapshots/<env>__<date>`, `merchantRules/<env>__<merchant>`, `settings/<env>__budgets`. A test forbids routes from importing the raw collections.
+- Plaid: link tokens use `client_user_id = env-<envId>`; an exchange stamps the item with the session's env. Webhooks and the scheduled sync have no session: they find the stored item, take its `envId`, and every write inherits it. `POST /api/sync` syncs only the active environment (debounced per environment); `/api/internal/sync` syncs all.
+- Data routes answer `403 {error:"no_environment"}` when the session has no active environment (zero memberships). The platform owner is **not** a member of other households and gets no access to their data.
+```ts
+GET  /api/environments → {current: string|null, environments: EnvSummary[]}        // my environments + role
+POST /api/environments/switch {envId} → {ok, current, environments} + new reserve_session | 403 (not a member)   // remembered as lastEnvId
+PATCH /api/environments/:id {name} → {id, name} | 404          // admin of that environment (404 for everyone else, including the platform owner)
+GET  /api/auth/me → also {environment: EnvSummary|null, environments: EnvSummary[]}
+```
+### Platform owner (`platformOwner` users only, 403 otherwise)
+```ts
+GET    /api/platform/environments → {environments: [{id, name, createdAt, memberCount, admins: [{id, displayName, username}]}]}
+POST   /api/platform/environments {name, admin: {username, displayName, temporaryPassword? }} → 201 {environment, admin, existing}   // validated before anything is created
+POST   /api/platform/environments/:id/admins {username, displayName, temporaryPassword?} → 201 | 409 if the environment already has an admin
+PATCH  /api/platform/environments/:id {name} → {id, name} | 404
+DELETE /api/platform/environments/:id → {ok:true} | 409 unless it has no members and no linked institutions
+GET    /api/platform/users → {users: [{id, username, displayName, disabled, platformOwner, totpEnabled, environmentCount}]}
+PATCH  /api/platform/users/:id {disabled} → global enable/disable (not yourself); disabling bumps sessionVersion
+POST   /api/platform/users/:id/reset-password {temporaryPassword} | POST .../reset-mfa     // any account; the only route for people in several environments
+```
+
+## Password policy (NIST SP 800-53 Rev 5 IA-5(1) -> SP 800-63B)
+`server/src/lib/passwordPolicy.core.ts` (byte-identical copy in `web/src/`, enforced by a test): 16-128 characters (Unicode code points after NFKC; never truncated), at least one uppercase, lowercase, digit and symbol, not on the bundled list `server/data/common-passwords.txt` (a few thousand entries, matched case-insensitively and with leet/edge-stripping, or when a listed word of 8+ characters makes up 60% of it), no context words (username, display-name words, `reserve`, `finance`, `slotted`; substring, case-insensitive), no run of 4+ identical characters, no sequences (abcd, 4321) covering most of it, not the current password. No periodic rotation. Failures answer `400 {error: <first message>, reasons: [{code, message}]}`.
+Applies to: `POST /api/auth/password` (including the forced first-sign-in change), admin-supplied temporary passwords (users, platform routes, CLI) and generated ones (20 characters from a CSPRNG, every class guaranteed). **Existing accounts:** at login, after a correct password, if the plaintext fails the policy `mustChangePassword` is set (audit `password_policy_upgrade_required`), so they pick a compliant one before reaching data.
 
 ### Bootstrap
-While `users` is empty, `POST /api/auth/login` with `username == BOOTSTRAP_ADMIN_USERNAME` and a password that matches `APP_PASSWORD_HASH` creates that admin (`BOOTSTRAP_ADMIN_NAME`, password re-hashed at cost 12) and answers `{next:'enroll'}`. Once any user exists `APP_PASSWORD_HASH` is ignored.
+While `users` is empty, `POST /api/auth/login` with `username == BOOTSTRAP_ADMIN_USERNAME` and a password that matches `APP_PASSWORD_HASH` creates the environment "Home" (fixed id `home`) and that user as platform owner + admin of it (`BOOTSTRAP_ADMIN_NAME`, password re-hashed at cost 12) and answers `{next:'enroll'}` (or `change_password` when that password fails the policy). Once any user exists `APP_PASSWORD_HASH` is ignored.
 
 ### Audit log
-One JSON line per event on stdout (`severity`, `message:"auth:<event>"`, `event`, `userId`, `username`, `ip`, `reason`/`changes`): login success/failure/lock, bootstrap, MFA success/failure/rate-limit/recovery-code use, enrollment, password change, recovery-code regeneration, user created/updated/deleted/password-reset/mfa-reset, logout. Never passwords, codes, secrets or tokens; unknown usernames are not logged.
+One JSON line per event on stdout (`severity`, `message:"auth:<event>"`, `event`, `userId`, `username`, `ip`, `reason`/`changes`): login success/failure/lock, bootstrap, MFA success/failure/rate-limit/recovery-code use, enrollment, password change, recovery-code regeneration, user created/updated/password-reset/mfa-reset/disabled/enabled, environment created/renamed/deleted/switched/migrated, membership added/removed/role-changed (with `envId`, `envName`), password-policy upgrade required, logout. Never passwords, codes, secrets or tokens; unknown usernames are not logged.
 
 ## Recurring costs and savings goals
 
@@ -154,3 +185,10 @@ POST   /api/goals/:id/contribute {amount /* non-zero; negative = withdrawal */, 
 - `current`: accounts goals = sum of the linked accounts' current balances (hidden accounts allowed) minus `startingBalance`, which is captured when "count only new savings" is on (at creation, when it is switched on, or when the linked accounts change). Manual goals = `manualAmount` + the sum of contributions.
 - `expectedPct` is linear from createdAt (APP_TIMEZONE date) to targetDate. Ahead if pct >= expectedPct + 5, behind if pct < expectedPct - 5, otherwise on_track; done when current >= target; no_date without a target date. `monthlyNeeded` = remaining / months left (days / 30.4375, rounded up, at least 1); null when done or undated.
 - `projectedDate` comes from the 90-day savings rate: accounts goals use the snapshots' per-account balances plus the live balance (needs >= 7 days of history); manual goals use the contributions in the window averaged over 30-90 days. null when the rate is <= 0 or unknown, and when done. The math lives in `server/src/lib/goals.ts`.
+
+
+## Environments migration and the admin CLI
+
+`runMigration` (`server/src/lib/migrate.ts`) runs at server startup (before listening; exits on failure so the previous revision keeps serving) and via the CLI. Idempotent. With no environments and existing users/data it creates "Home" (id `home`), converts each user's global role into a membership of Home (`lastEnvId` too), marks `BOOTSTRAP_ADMIN_USERNAME` (else the oldest admin) as `platformOwner`, stamps `envId: "home"` on every finance doc lacking one (batches <= 500 writes; snapshots, merchantRules and settings are moved to `home__<id>`), then records `migration.completedAt` on the Home environment; afterwards startup costs one document read. Fresh installs do nothing (bootstrap login creates Home). Legacy `users.role` is left in place and unused.
+
+`server/src/cli/admin.ts` (`npm run admin -- ...`, wrapper `scripts/admin.sh <project-id> <command>`) uses the operator's Application Default Credentials (`gcloud auth application-default login`): `reset-password <username> [--reset-mfa]` (prints a compliant temporary password once on stdout; creates the platform owner when there are no users at all), `migrate`, `list-users`. Every run writes an audit line (stderr) and a durable `adminAudit/{id}` document.

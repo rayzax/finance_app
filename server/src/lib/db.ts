@@ -14,7 +14,23 @@ export function db(): Firestore {
   return fs;
 }
 
-export const col = {
+/** Tests inject an in-memory Firestore here (see testing/fakeFirestore.ts). Pass null to go back to the real one. */
+export function setFirestoreForTests(f: unknown): void {
+  fs = (f ?? undefined) as Firestore | undefined;
+}
+
+/** Every collection that holds one household's data. Each document carries an `envId`. */
+export const FINANCE_COLLECTIONS = [
+  'items', 'accounts', 'transactions', 'merchantRules', 'snapshots', 'recurring', 'settings', 'recurringCosts', 'goals',
+] as const;
+export type FinanceCollection = (typeof FINANCE_COLLECTIONS)[number];
+
+/**
+ * Raw, UNSCOPED collection handles. Finance data must be reached through `EnvRepo` (lib/envRepo.ts), which adds the
+ * environment filter structurally; routes never import this (a test enforces it). It is for the repository itself,
+ * the migration, and the Plaid webhook / scheduled sync, which have no session and resolve the env from the item.
+ */
+export const rawCol = {
   items: () => db().collection('items'),
   accounts: () => db().collection('accounts'),
   transactions: () => db().collection('transactions'),
@@ -26,11 +42,15 @@ export const col = {
   goals: () => db().collection('goals'),
   users: () => db().collection('users'),
   usernames: () => db().collection('usernames'),
+  environments: () => db().collection('environments'),
+  adminAudit: () => db().collection('adminAudit'),
 };
 
 export type ItemStatus = 'ok' | 'login_required' | 'error';
 
 export interface ItemDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
   institutionId?: string;
   institutionName: string;
   accessTokenEnc: string;
@@ -43,6 +63,8 @@ export interface ItemDoc {
 }
 
 export interface AccountDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
   itemId: string;
   institutionName: string;
   name: string;
@@ -60,6 +82,8 @@ export interface AccountDoc {
 }
 
 export interface TransactionDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
   itemId: string;
   accountId: string;
   date: string;
@@ -78,6 +102,8 @@ export interface TransactionDoc {
 }
 
 export interface RecurringCostDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
   name: string;
   amount: number;
   dayOfMonth: number;
@@ -89,6 +115,8 @@ export interface RecurringCostDoc {
 }
 
 export interface GoalDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
   name: string;
   targetAmount: number;
   targetDate: string | null;

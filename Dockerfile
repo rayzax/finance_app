@@ -25,6 +25,8 @@ WORKDIR /app
 COPY --from=server-build --chown=node:node /app/server/package.json ./package.json
 COPY --from=server-build --chown=node:node /app/server/node_modules ./node_modules
 COPY --from=server-build --chown=node:node /app/server/dist ./dist
+# common-password list for the password policy (read as ../../data/common-passwords.txt from dist/lib)
+COPY --from=server-build --chown=node:node /app/server/data ./data
 COPY --from=web-build --chown=node:node /app/web/dist ./public
 USER node
 EXPOSE 8080

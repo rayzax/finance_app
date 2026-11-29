@@ -157,9 +157,25 @@ export interface GoalsResponse {
 }
 
 export type Role = 'admin' | 'member';
-export interface AuthUser { id: string; username: string; displayName: string; initials: string; role: Role }
-export interface Me { authenticated: true; user: AuthUser; mustChangePassword: boolean }
+export interface AuthUser {
+  id: string; username: string; displayName: string; initials: string;
+  platformOwner: boolean;
+  /** Active environment (null: none, so no data) and the user's role in it. */
+  envId: string | null;
+  role: Role | null;
+}
+export interface EnvSummary { id: string; name: string; role: Role }
+export interface Me {
+  authenticated: true; user: AuthUser; mustChangePassword: boolean;
+  environment: EnvSummary | null; environments: EnvSummary[];
+}
 export interface Person {
   id: string; username: string; displayName: string; role: Role;
   totpEnabled: boolean; disabled: boolean; lastLoginAt: string | null; createdAt: string;
+  /** How many OTHER environments this person belongs to (password/MFA reset is then platform-owner only). */
+  otherEnvironments: number;
+}
+export interface PlatformEnv {
+  id: string; name: string; createdAt: string; memberCount: number;
+  admins: { id: string; displayName: string; username: string }[];
 }

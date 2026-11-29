@@ -1,9 +1,20 @@
+export interface PolicyReason { code: string; message: string }
+
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** Password-policy failures, when the server sent them (400 on password routes). */
+  reasons: PolicyReason[];
+  constructor(status: number, message: string, reasons: PolicyReason[] = []) {
     super(message);
     this.status = status;
+    this.reasons = reasons;
   }
+}
+
+let onNoEnvironment: (() => void) | null = null;
+/** Called when any request answers 403 no_environment (the user was removed from, or never had, an environment). */
+export function setNoEnvironmentHandler(fn: (() => void) | null) {
+  onNoEnvironment = fn;
 }
 
 let onUnauthorized: (() => void) | null = null;
@@ -47,9 +58,13 @@ export async function api<T>(path: string, opts: Opts = {}): Promise<T> {
     onPasswordChangeRequired?.();
     throw new ApiError(403, 'Change your password to continue');
   }
+  if (res.status === 403 && (data as { error?: string } | null)?.error === 'no_environment') {
+    onNoEnvironment?.();
+    throw new ApiError(403, 'No environment');
+  }
   if (!res.ok) {
-    const msg = (data as { error?: string } | null)?.error ?? `Request failed (${res.status})`;
-    throw new ApiError(res.status, msg);
+    const body = data as { error?: string; reasons?: PolicyReason[] } | null;
+    throw new ApiError(res.status, body?.error ?? `Request failed (${res.status})`, Array.isArray(body?.reasons) ? body.reasons : []);
   }
   return data as T;
 }

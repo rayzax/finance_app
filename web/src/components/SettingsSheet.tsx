@@ -8,6 +8,9 @@ import { Sheet } from './Sheet';
 import { ErrorBanner } from './bits';
 import { ChangePasswordSheet } from './ChangePassword';
 import { PeopleSheet } from './PeopleSheet';
+import { EnvSwitchSheet } from './EnvSwitchSheet';
+import { EnvNameSheet } from './EnvNameSheet';
+import { PlatformEnvsSheet } from './PlatformEnvsSheet';
 import { RecoveryCodesSheet } from './RecoveryCodesSheet';
 import { NameSheet } from './NameSheet';
 
@@ -18,8 +21,10 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
-  const [panel, setPanel] = useState<'password' | 'codes' | 'people' | 'name' | null>(null);
-  const me = useMe().data?.user;
+  const [panel, setPanel] = useState<'password' | 'codes' | 'people' | 'name' | 'env' | 'platform' | 'envname' | null>(null);
+  const meData = useMe().data;
+  const me = meData?.user;
+  const envName = meData?.environment?.name;
 
   const logout = async () => {
     try {
@@ -51,6 +56,9 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
   if (panel === 'name' && me) return <NameSheet current={me.displayName} onClose={onClose} />;
   if (panel === 'codes') return <RecoveryCodesSheet onClose={onClose} />;
   if (panel === 'people' && me) return <PeopleSheet meId={me.id} onClose={onClose} />;
+  if (panel === 'envname' && meData?.environment) return <EnvNameSheet envId={meData.environment.id} current={meData.environment.name} onClose={onClose} />;
+  if (panel === 'env') return <EnvSwitchSheet onClose={onClose} />;
+  if (panel === 'platform') return <PlatformEnvsSheet onClose={onClose} />;
 
   return (
     <Sheet title="Settings" onClose={onClose}>
@@ -68,8 +76,13 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
         </button>
         {me && (
           <div className="row" role="group" aria-label="Signed in as">
-            <span className="row-mid"><span className="row-title">{me.displayName}</span><span className="row-sub">@{me.username} · {me.role === 'admin' ? 'Admin' : 'Member'}</span></span>
+            <span className="row-mid"><span className="row-title">{me.displayName}</span><span className="row-sub">@{me.username} · {me.role === 'admin' ? 'Admin' : 'Member'}{envName ? ` · ${envName}` : ''}</span></span>
           </div>
+        )}
+        {(meData?.environments.length ?? 0) > 1 && (
+          <button className="row" style={rowBtn} onClick={() => setPanel('env')}>
+            <span className="row-mid"><span className="row-title">Environment</span><span className="row-sub">{envName ?? 'Choose one'} · Switch household</span></span>
+          </button>
         )}
         <button className="row" style={rowBtn} onClick={() => setPanel('name')}>
           <span className="row-mid"><span className="row-title">Your name</span><span className="row-sub">{me?.displayName ?? ''}</span></span>
@@ -82,7 +95,17 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
         </button>
         {me?.role === 'admin' && (
           <button className="row" style={rowBtn} onClick={() => setPanel('people')}>
-            <span className="row-mid"><span className="row-title">People</span><span className="row-sub">Add and manage who can sign in</span></span>
+            <span className="row-mid"><span className="row-title">People</span><span className="row-sub">Add and manage who is in {envName ?? 'this household'}</span></span>
+          </button>
+        )}
+        {me?.role === 'admin' && meData?.environment && (
+          <button className="row" style={rowBtn} onClick={() => setPanel('envname')}>
+            <span className="row-mid"><span className="row-title">Environment name</span><span className="row-sub">{meData.environment.name}</span></span>
+          </button>
+        )}
+        {me?.platformOwner && (
+          <button className="row" style={rowBtn} onClick={() => setPanel('platform')}>
+            <span className="row-mid"><span className="row-title">Environments</span><span className="row-sub">Create and manage households</span></span>
           </button>
         )}
         <div className="row" role="group" aria-label="Appearance">

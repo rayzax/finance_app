@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { col, db } from './db';
+import { db, rawCol as col } from './db';
 
 export type Role = 'admin' | 'member';
 
@@ -9,7 +9,14 @@ export interface UserDoc {
   displayName: string;
   initials: string;
   passwordHash: string;
-  role: Role;
+  /** Environments (households) this user belongs to, with their role in each. */
+  memberships: Record<string, Role>;
+  /** Can create/rename/delete environments and assign their first admin. Sees NO finance data it is not a member of. */
+  platformOwner: boolean;
+  /** Last environment used; picked at login when the user belongs to several. */
+  lastEnvId: string | null;
+  /** Pre-environments global role. Only read by the migration; never written by the app. */
+  role?: Role;
   /** Encrypted (KMS in prod, AES-GCM in dev) base32 TOTP secret; null until enrolled. */
   totpSecretEnc: string | null;
   /** Secret generated during enrollment, not yet proven by a code. Promoted on enable. */
@@ -39,7 +46,11 @@ export interface AuthUser {
   username: string;
   displayName: string;
   initials: string;
-  role: Role;
+  platformOwner: boolean;
+  /** The session's active environment (null: no environment, so no data). */
+  envId: string | null;
+  /** Role in the active environment. */
+  role: Role | null;
 }
 
 export const USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
@@ -58,28 +69,42 @@ export function deriveInitials(displayName: string): string {
   return out.toUpperCase() || '?';
 }
 
-export function toAuthUser(u: StoredUser): AuthUser {
-  return { id: u.id, username: u.username, displayName: u.displayName, initials: u.initials, role: u.role };
+export function toAuthUser(u: StoredUser, envId: string | null = null): AuthUser {
+  return {
+    id: u.id, username: u.username, displayName: u.displayName, initials: u.initials,
+    platformOwner: u.platformOwner === true, envId, role: envId ? (u.memberships?.[envId] ?? null) : null,
+  };
 }
 
-/** Admin-facing listing row. Deliberately an allow-list. */
-export function toPublicUser(u: StoredUser) {
+/**
+ * Admin-facing listing row for one environment. Deliberately an allow-list. `otherEnvironments` lets the UI explain why
+ * password/MFA reset is not offered for someone who also belongs to another household.
+ */
+export function toPublicUser(u: StoredUser, envId: string) {
   return {
     id: u.id,
     username: u.username,
     displayName: u.displayName,
-    role: u.role,
+    role: u.memberships[envId] as Role,
     totpEnabled: u.totpEnabled,
     disabled: u.disabled,
     lastLoginAt: u.lastLoginAt,
     createdAt: u.createdAt,
+    otherEnvironments: Object.keys(u.memberships).filter((k) => k !== envId).length,
   };
 }
+
+/** Ids of the active (not disabled) admins of an environment, from a full user list. */
+export function activeAdminsOf(all: { id: string; disabled: boolean; memberships: Record<string, Role> }[], envId: string): string[] {
+  return all.filter((u) => !u.disabled && u.memberships?.[envId] === 'admin').map((u) => u.id);
+}
+export const membersOf = (all: StoredUser[], envId: string): StoredUser[] => all.filter((u) => Boolean(u.memberships?.[envId]));
 
 export function newUserDoc(init: {
   username: string;
   displayName: string;
-  role: Role;
+  memberships?: Record<string, Role>;
+  platformOwner?: boolean;
   passwordHash: string;
   mustChangePassword: boolean;
   createdBy: string | null;
@@ -90,7 +115,9 @@ export function newUserDoc(init: {
     displayName: init.displayName,
     initials: deriveInitials(init.displayName),
     passwordHash: init.passwordHash,
-    role: init.role,
+    memberships: { ...(init.memberships ?? {}) },
+    platformOwner: init.platformOwner ?? false,
+    lastEnvId: null,
     totpSecretEnc: null,
     totpPendingEnc: null,
     totpEnabled: false,
@@ -132,15 +159,16 @@ export interface UserStore {
   create(doc: UserDoc): Promise<StoredUser>;
   /**
    * Atomically read the user, decide, and write. `fn` is synchronous and may run more than once (transaction retry),
-   * so it must be pure. `activeAdminIds` lists non-disabled admins as seen in the same transaction.
+   * so it must be pure. `all` is every user as seen in the same transaction (for per-environment last-admin guards).
    * Resolves `{ok:false, reason:'not_found'}` for a missing user, or the reason given by `{abort}`.
    * For `{delete:true}` the result is `{ok:true, user:null}`.
    */
-  mutate(id: string, fn: (u: StoredUser, activeAdminIds: string[]) => MutateDecision): Promise<MutateResult>;
+  mutate(id: string, fn: (u: StoredUser, all: StoredUser[]) => MutateDecision): Promise<MutateResult>;
 }
 
-const toStored = (d: FirebaseFirestore.DocumentSnapshot): StoredUser => ({ id: d.id, ...(d.data() as UserDoc) });
-const isActiveAdmin = (u: UserDoc) => u.role === 'admin' && !u.disabled;
+/** Documents written before environments have no memberships; give them empty ones until the migration runs. */
+const normalize = (u: UserDoc): UserDoc => ({ ...u, memberships: u.memberships ?? {}, platformOwner: u.platformOwner === true, lastEnvId: u.lastEnvId ?? null });
+const toStored = (d: FirebaseFirestore.DocumentSnapshot): StoredUser => ({ id: d.id, ...normalize(d.data() as UserDoc) });
 
 export class FirestoreUserStore implements UserStore {
   async isEmpty(): Promise<boolean> {
@@ -174,15 +202,14 @@ export class FirestoreUserStore implements UserStore {
     return { id, ...doc };
   }
 
-  async mutate(id: string, fn: (u: StoredUser, activeAdminIds: string[]) => MutateDecision): Promise<MutateResult> {
+  async mutate(id: string, fn: (u: StoredUser, all: StoredUser[]) => MutateDecision): Promise<MutateResult> {
     return db().runTransaction(async (tx): Promise<MutateResult> => {
       const ref = col.users().doc(id);
       const snap = await tx.get(ref);
       if (!snap.exists) return { ok: false, reason: 'not_found' };
-      const all = await tx.get(col.users()); // household-sized; also covers the admin guard atomically
+      const all = await tx.get(col.users()); // small (a few households); also covers the admin guards atomically
       const user = toStored(snap);
-      const admins = all.docs.filter((d) => isActiveAdmin(d.data() as UserDoc)).map((d) => d.id);
-      const decision = fn(user, admins);
+      const decision = fn(user, all.docs.map(toStored));
       if ('abort' in decision) return { ok: false, reason: decision.abort };
       if ('delete' in decision) {
         tx.delete(ref);
@@ -193,6 +220,7 @@ export class FirestoreUserStore implements UserStore {
       return { ok: true, user: { ...user, ...decision.patch } };
     });
   }
+
 }
 
 /** In-memory store with the same semantics, for tests and local experiments. */
@@ -220,12 +248,12 @@ export class MemoryUserStore implements UserStore {
     this.usernames.set(doc.username, id);
     return { id, ...structuredClone(doc) };
   }
-  async mutate(id: string, fn: (u: StoredUser, activeAdminIds: string[]) => MutateDecision): Promise<MutateResult> {
+  async mutate(id: string, fn: (u: StoredUser, all: StoredUser[]) => MutateDecision): Promise<MutateResult> {
     const cur = this.users.get(id);
     if (!cur) return { ok: false, reason: 'not_found' };
     const user: StoredUser = { id, ...structuredClone(cur) };
-    const admins = [...this.users.entries()].filter(([, u]) => isActiveAdmin(u)).map(([i]) => i);
-    const decision = fn(user, admins);
+    const all = [...this.users.entries()].map(([i, u]) => ({ id: i, ...structuredClone(normalize(u)) }));
+    const decision = fn(user, all);
     if ('abort' in decision) return { ok: false, reason: decision.abort };
     if ('delete' in decision) {
       this.users.delete(id);

@@ -2,8 +2,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  checkPassword, cookieOptions, createAuthMiddleware, createPendingToken, createSessionToken, requireCsrfHeader,
-  passwordTooLong, PENDING_MAX_AGE_S, SESSION_MAX_AGE_S, verifyPendingToken, verifySessionToken, COOKIE_NAME,
+  checkPassword, hashPassword, cookieOptions, createAuthMiddleware, createPendingToken, createSessionToken, requireCsrfHeader,
+  PENDING_MAX_AGE_S, SESSION_MAX_AGE_S, verifyPendingToken, verifySessionToken, COOKIE_NAME,
   PENDING_COOKIE_NAME, USER_CACHE_TTL_MS,
 } from './auth';
 import { resetConfig } from './config';
@@ -22,7 +22,7 @@ beforeAll(() => {
 
 describe('session tokens', () => {
   it('round-trips and carries the user id and session version', () => {
-    expect(verifySessionToken(createSessionToken('u1', 7, SECRET), SECRET)).toEqual({ userId: 'u1', sv: 7 });
+    expect(verifySessionToken(createSessionToken('u1', 7, SECRET), SECRET)).toEqual({ userId: 'u1', sv: 7, envId: null });
   });
 
   it('issues HS256 tokens with a 30-day lifetime, typ=session and a session audience', () => {
@@ -147,10 +147,19 @@ describe('checkPassword', () => {
     await expect(checkPassword(PASSWORD, 'not-a-bcrypt-hash')).resolves.toBe(false);
   });
 
-  it('flags passwords over bcrypt\'s 72-byte limit', () => {
-    expect(passwordTooLong('a'.repeat(72))).toBe(false);
-    expect(passwordTooLong('a'.repeat(73))).toBe(true);
-    expect(passwordTooLong('é'.repeat(37))).toBe(true);
+  it('new hashes cover the WHOLE password (no bcrypt 72-byte truncation) and are NFKC-normalised', async () => {
+    const long = 'A1!'.padEnd(100, 'x');
+    const h = await hashPassword(long, 4);
+    expect(h.startsWith('bcrypt-sha256$')).toBe(true);
+    await expect(checkPassword(long, h)).resolves.toBe(true);
+    await expect(checkPassword(long.slice(0, 80) + 'y'.repeat(20), h)).resolves.toBe(false); // differs after byte 72
+    await expect(checkPassword('Ａ1!'.padEnd(30, 'x'), await hashPassword('A1!'.padEnd(30, 'x'), 4))).resolves.toBe(true); // fullwidth A -> A
+  });
+
+  it('legacy plain-bcrypt hashes still verify', async () => {
+    const legacy = bcrypt.hashSync('legacy password 1', 4);
+    await expect(checkPassword('legacy password 1', legacy)).resolves.toBe(true);
+    await expect(checkPassword('legacy password 2', legacy)).resolves.toBe(false);
   });
 });
 

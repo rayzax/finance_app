@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { FieldPath } from '@google-cloud/firestore';
 import { z } from 'zod';
-import { col, db, deleteQuery, AccountDoc, ItemDoc, TransactionDoc } from '../lib/db';
+import { deleteQuery, AccountDoc, TransactionDoc } from '../lib/db';
 import {
   CATEGORIES, GROUP_LABELS, GROUP_ORDER, SPEND_CATEGORIES, categoryLabel, isCategoryKey, kindOf, normalizeMerchant, Group,
 } from '../lib/categories';
@@ -10,6 +10,7 @@ import { buildForecast, Stream } from '../lib/forecast';
 import { computeTotals, writeSnapshot } from '../lib/sync';
 import { logPlaidError, plaid, plaidErrorCode } from '../lib/plaid';
 import { decryptToken } from '../lib/crypto';
+import type { EnvRepo } from '../lib/envRepo';
 import { loadAccounts, parseBody, round2 } from './util';
 import { loadCostsForMonth } from './recurringCosts';
 import { latestSyncAt } from './sync';
@@ -23,14 +24,15 @@ export function dataRouter(): Router {
 
   // ---- summary ----
   r.get('/summary', async (req, res) => {
+    const repo = req.repo!;
     const q = String(req.query.range ?? '1M').toUpperCase();
     const range: Range = (['1M', '3M', '1Y', 'ALL'] as const).includes(q as Range) ? (q as Range) : '1M';
     const today = todayStr();
     const start = rangeStart(range, today);
     const [accounts, snaps, lastSyncAt] = await Promise.all([
-      loadAccounts(),
-      (start ? col.snapshots().where('date', '>=', start) : col.snapshots()).orderBy('date').get(),
-      latestSyncAt(),
+      loadAccounts(repo),
+      (start ? repo.snapshots.query().where('date', '>=', start) : repo.snapshots.query()).orderBy('date').get(),
+      latestSyncAt(repo),
     ]);
     const totals = computeTotals(accounts);
     const series = snaps.docs
@@ -62,8 +64,9 @@ export function dataRouter(): Router {
     available: a.available, limit: a.limit, currency: a.currency, hidden: !!a.hidden,
   });
 
-  r.get('/accounts', async (_req, res) => {
-    const [accounts, itemsSnap] = await Promise.all([loadAccounts(), col.items().get()]);
+  r.get('/accounts', async (req, res) => {
+    const repo = req.repo!;
+    const [accounts, itemDocs] = await Promise.all([loadAccounts(repo), repo.items.list()]);
     const groups = GROUP_ORDER.map((g) => {
       const list = accounts
         .filter((a) => a.group === g)
@@ -74,10 +77,10 @@ export function dataRouter(): Router {
         accounts: list.map(accountOut),
       };
     }).filter((g) => g.accounts.length > 0);
-    const items = itemsSnap.docs.map((d) => {
-      const i = d.data() as ItemDoc; // accessTokenEnc deliberately not returned
+    const items = itemDocs.map((i) => {
+      // accessTokenEnc deliberately not returned
       return {
-        id: d.id, institutionName: i.institutionName, status: i.status, error: i.error ?? null,
+        id: i.id, institutionName: i.institutionName, status: i.status, error: i.error ?? null,
         lastSyncAt: i.lastSyncAt ?? null, newAccountsAvailable: !!i.newAccountsAvailable,
       };
     });
@@ -87,12 +90,14 @@ export function dataRouter(): Router {
   r.patch('/accounts/:id', async (req, res) => {
     const body = parseBody(z.object({ hidden: z.boolean() }).strict(), req, res);
     if (!body) return;
-    const ref = col.accounts().doc(String(req.params.id));
-    const snap = await ref.get();
-    if (!snap.exists) { res.status(404).json({ error: 'Account not found' }); return; }
-    await ref.set({ hidden: body.hidden, updatedAt: new Date().toISOString() }, { merge: true });
-    await writeSnapshot();
-    res.json(accountOut({ id: ref.id, ...((await ref.get()).data() as AccountDoc) }));
+    const repo = req.repo!;
+    const id = String(req.params.id);
+    if (!(await repo.accounts.merge(id, { hidden: body.hidden, updatedAt: new Date().toISOString() }))) {
+      res.status(404).json({ error: 'Account not found' });
+      return;
+    }
+    await writeSnapshot(repo);
+    res.json(accountOut((await repo.accounts.get(id))!));
   });
 
   // ---- transactions ----
@@ -111,11 +116,12 @@ export function dataRouter(): Router {
     const today = todayStr();
     const month = monthOf(today);
 
-    const accounts = await loadAccounts();
+    const repo = req.repo!;
+    const accounts = await loadAccounts(repo);
     const hidden = new Set(accounts.filter((a) => a.hidden).map((a) => a.id));
     const names = new Map(accounts.map((a) => [a.id, a.name]));
 
-    let base: FirebaseFirestore.Query = col.transactions();
+    let base: FirebaseFirestore.Query = repo.transactions.query();
     if (kind) base = base.where('kind', '==', kind);
     base = base.orderBy('date', 'desc').orderBy(FieldPath.documentId(), 'desc');
     let cursor = before ? before.split('|') : undefined;
@@ -148,7 +154,7 @@ export function dataRouter(): Router {
     const nextCursor = more && lastPicked ? `${lastPicked.date}|${lastPicked.id}` : null;
 
     // Month totals (refunds reduce spending; income amounts are negative in Plaid's sign).
-    const mSnap = await col.transactions().where('month', '==', month).get();
+    const mSnap = await repo.transactions.query().where('month', '==', month).get();
     let monthSpent = 0, monthEarned = 0;
     for (const d of mSnap.docs) {
       const t = d.data() as TransactionDoc;
@@ -163,25 +169,26 @@ export function dataRouter(): Router {
     const body = parseBody(
       z.object({ category: z.string().refine(isCategoryKey), applyToMerchant: z.boolean().optional() }).strict(), req, res);
     if (!body) return;
-    const ref = col.transactions().doc(String(req.params.id));
-    const snap = await ref.get();
-    if (!snap.exists) { res.status(404).json({ error: 'Transaction not found' }); return; }
-    const t = snap.data() as TransactionDoc;
-    await ref.set({ category: body.category, userCategory: body.category, kind: kindOf(body.category), updatedAt: new Date().toISOString() }, { merge: true });
+    const repo = req.repo!;
+    const txId = String(req.params.id);
+    const t = await repo.transactions.get(txId);
+    if (!t) { res.status(404).json({ error: 'Transaction not found' }); return; }
+    await repo.transactions.merge(txId, { category: body.category, userCategory: body.category, kind: kindOf(body.category), updatedAt: new Date().toISOString() });
     if (body.applyToMerchant) {
       const id = normalizeMerchant(t.merchantName || t.name);
-      if (id) await col.merchantRules().doc(id).set({ category: body.category, updatedAt: new Date().toISOString() });
+      if (id) await repo.merchantRules.set(id, { category: body.category, updatedAt: new Date().toISOString() });
     }
-    const accounts = await loadAccounts();
+    const accounts = await loadAccounts(repo);
     const names = new Map(accounts.map((a) => [a.id, a.name]));
-    res.json(txOut({ id: ref.id, ...((await ref.get()).data() as TransactionDoc) }, names));
+    res.json(txOut((await repo.transactions.get(txId))!, names));
   });
 
   r.get('/transactions.csv', async (req, res) => {
     const month = String(req.query.month ?? monthOf(todayStr()));
     if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
+    const repo = req.repo!;
     const [snap, accounts] = await Promise.all([
-      col.transactions().where('month', '==', month).orderBy('date', 'desc').get(), loadAccounts(),
+      repo.transactions.query().where('month', '==', month).orderBy('date', 'desc').get(), loadAccounts(repo),
     ]);
     const names = new Map(accounts.map((a) => [a.id, a.name]));
     // Neutralise spreadsheet formula injection in text cells.
@@ -201,17 +208,15 @@ export function dataRouter(): Router {
   });
 
   // ---- budgets ----
-  const loadLimits = async (): Promise<Record<string, number>> => {
-    const s = await col.settings().doc('budgets').get();
-    return (s.exists ? (s.data()?.limits as Record<string, number>) : undefined) ?? {};
-  };
+  const loadLimits = async (repo: EnvRepo): Promise<Record<string, number>> => (await repo.settings.get('budgets'))?.limits ?? {};
 
   r.get('/budgets', async (req, res) => {
     const today = todayStr();
     const month = req.query.month ? String(req.query.month) : monthOf(today);
     if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
+    const repo = req.repo!;
     const [limits, snap, accounts] = await Promise.all([
-      loadLimits(), col.transactions().where('month', '==', month).where('kind', '==', 'spend').get(), loadAccounts(),
+      loadLimits(repo), repo.transactions.query().where('month', '==', month).where('kind', '==', 'spend').get(), loadAccounts(repo),
     ]);
     const hidden = new Set(accounts.filter((a) => a.hidden).map((a) => a.id));
     const spentBy: Record<string, number> = {};
@@ -244,16 +249,17 @@ export function dataRouter(): Router {
     }).strict();
     const body = parseBody(schema, req, res);
     if (!body) return;
-    await col.settings().doc('budgets').set({ limits: body.limits, updatedAt: new Date().toISOString() });
+    await req.repo!.settings.set('budgets', { limits: body.limits, updatedAt: new Date().toISOString() });
     res.json({ ok: true });
   });
 
   // ---- cashflow ----
-  r.get('/cashflow', async (_req, res) => {
+  r.get('/cashflow', async (req, res) => {
+    const repo = req.repo!;
     const asOf = todayStr();
     const [accounts, recSnap, snaps, costs] = await Promise.all([
-      loadAccounts(), col.recurring().get(), col.snapshots().where('date', '>=', addDays(asOf, -35)).orderBy('date').get(),
-      loadCostsForMonth(monthOf(asOf), asOf),
+      loadAccounts(repo), repo.recurring.query().get(), repo.snapshots.query().where('date', '>=', addDays(asOf, -35)).orderBy('date').get(),
+      loadCostsForMonth(repo, monthOf(asOf), asOf),
     ]);
     const manualCosts = costs.items.filter((c) => c.active).map((c) => ({
       name: c.name, amount: c.amount, dayOfMonth: c.dayOfMonth, matchMerchant: c.matchMerchant, paidThisMonth: c.status === 'paid',
@@ -273,12 +279,12 @@ export function dataRouter(): Router {
 
   // ---- items ----
   r.delete('/items/:id', async (req, res) => {
+    const repo = req.repo!;
     const id = String(req.params.id);
-    const ref = col.items().doc(id);
-    const snap = await ref.get();
-    if (!snap.exists) { res.status(404).json({ error: 'Item not found' }); return; }
+    const item = await repo.items.get(id);
+    if (!item) { res.status(404).json({ error: 'Item not found' }); return; }
     try {
-      await plaid().itemRemove({ access_token: await decryptToken((snap.data() as ItemDoc).accessTokenEnc) });
+      await plaid().itemRemove({ access_token: await decryptToken(item.accessTokenEnc) });
     } catch (e) {
       if (plaidErrorCode(e) !== 'ITEM_NOT_FOUND') {
         logPlaidError(`remove item ${id}`, e);
@@ -286,11 +292,11 @@ export function dataRouter(): Router {
         return;
       }
     }
-    await deleteQuery(col.accounts().where('itemId', '==', id));
-    await deleteQuery(col.transactions().where('itemId', '==', id));
-    await col.recurring().doc(id).delete();
-    await ref.delete();
-    await writeSnapshot();
+    await deleteQuery(repo.accounts.query().where('itemId', '==', id));
+    await deleteQuery(repo.transactions.query().where('itemId', '==', id));
+    await repo.recurring.delete(id);
+    await repo.items.delete(id);
+    await writeSnapshot(repo);
     res.json({ ok: true });
   });
 

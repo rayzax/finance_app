@@ -4,11 +4,14 @@ import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { createAuthMiddleware, requireCsrfHeader } from './lib/auth';
+import { FirestoreEnvironmentStore, type EnvironmentStore } from './lib/environments';
 import { FirestoreUserStore, type UserStore } from './lib/users';
 import { getConfig } from './lib/config';
 import { redactPlaidError } from './lib/plaid';
 import { authRouter } from './routes/auth';
 import { dataRouter } from './routes/data';
+import { environmentsRouter } from './routes/environments';
+import { platformRouter } from './routes/platform';
 import { goalsRouter } from './routes/goals';
 import { recurringCostsRouter } from './routes/recurringCosts';
 import { devRouter } from './routes/dev';
@@ -23,6 +26,8 @@ export interface AppDeps {
   runInternalSync?: () => Promise<void>;
   /** User persistence (default: Firestore). Tests inject MemoryUserStore. */
   userStore?: UserStore;
+  /** Environment persistence (default: Firestore). Tests inject MemoryEnvironmentStore. */
+  envStore?: EnvironmentStore;
   /** Clock for TOTP windows, lockouts and the user cache (default Date.now). */
   now?: () => number;
   /** bcrypt cost for new password hashes (default 12; tests lower it). */
@@ -32,6 +37,7 @@ export interface AppDeps {
 export function createApp(deps: AppDeps = {}): express.Express {
   const cfg = getConfig();
   const store = deps.userStore ?? new FirestoreUserStore();
+  const envStore = deps.envStore ?? new FirestoreEnvironmentStore();
   const now = deps.now ?? Date.now;
   const mw = createAuthMiddleware(store, now);
   const app = express();
@@ -73,12 +79,17 @@ export function createApp(deps: AppDeps = {}): express.Express {
   // Auth and user-management responses carry secrets (QR, recovery codes): never cacheable.
   app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
-  app.use('/api/auth', authRouter({ store, mw, now, bcryptCost: deps.bcryptCost }));
+  app.use('/api/auth', authRouter({ store, envStore, mw, now, bcryptCost: deps.bcryptCost }));
   app.use('/api/internal', internalRouter(deps.oidcVerifier, deps.runInternalSync));
 
   // Everything else under /api requires a session (and the CSRF header on mutations).
   app.use('/api', mw.requireSession, requireCsrfHeader, mw.requirePasswordCurrent);
-  app.use('/api/users', mw.requireAdmin, usersRouter({ store, mw, now, bcryptCost: deps.bcryptCost }));
+  // Routes that work without an active environment: switching, and platform-owner management of environments.
+  app.use('/api/environments', environmentsRouter({ store, envStore, mw }));
+  app.use('/api/platform', mw.requirePlatformOwner, platformRouter({ store, envStore, mw, now, bcryptCost: deps.bcryptCost }));
+  // Everything below is per environment: requireEnv sets req.repo, the only door to finance data.
+  app.use('/api', mw.requireEnv);
+  app.use('/api/users', mw.requireEnvAdmin, usersRouter({ store, envStore, mw, now, bcryptCost: deps.bcryptCost }));
   app.use('/api/plaid', plaidRouter());
   app.use('/api', syncRouter());
   app.use('/api', dataRouter());

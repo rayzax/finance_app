@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { col, GoalDoc } from '../lib/db';
+import type { GoalDoc } from '../lib/db';
+import type { EnvRepo } from '../lib/envRepo';
 import { addDays, isDateStr, todayStr } from '../lib/dates';
 import {
   RATE_WINDOW_DAYS, contributionRatePerDay, evaluateGoal, projectDate, savingsRatePerDay, summarizeGoals,
@@ -65,11 +66,11 @@ export function goalsRouter(): Router {
     };
   };
 
-  const loadCtx = async () => {
+  const loadCtx = async (repo: EnvRepo) => {
     const today = todayStr();
     const [accounts, snapSnap] = await Promise.all([
-      loadAccounts(),
-      col.snapshots().where('date', '>=', addDays(today, -RATE_WINDOW_DAYS)).orderBy('date').get(),
+      loadAccounts(repo),
+      repo.snapshots.query().where('date', '>=', addDays(today, -RATE_WINDOW_DAYS)).orderBy('date').get(),
     ]);
     const snaps = snapSnap.docs.map((d) => ({ date: String(d.data().date), balances: d.data().balances as Record<string, number> | undefined }));
     return { today, accounts, snaps };
@@ -81,9 +82,10 @@ export function goalsRouter(): Router {
     return accountIds.some((id) => !have.has(id));
   };
 
-  r.get('/goals', async (_req, res) => {
-    const [snap, ctx] = await Promise.all([col.goals().get(), loadCtx()]);
-    const rows: GoalRow[] = snap.docs.map((d) => ({ id: d.id, ...(d.data() as GoalDoc) })).filter((g) => !g.archived);
+  r.get('/goals', async (req, res) => {
+    const repo = req.repo!;
+    const [all, ctx] = await Promise.all([repo.goals.list(), loadCtx(repo)]);
+    const rows: GoalRow[] = all.filter((g) => !g.archived);
     rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const goals = rows.map((g) => goalOut(g, ctx));
     res.json({ goals, summary: summarizeGoals(goals) });
@@ -92,30 +94,32 @@ export function goalsRouter(): Router {
   r.post('/goals', async (req, res) => {
     const body = parseBody(createSchema, req, res);
     if (!body) return;
-    const accounts = await loadAccounts();
+    const repo = req.repo!;
+    const accounts = await loadAccounts(repo);
     const accountIds = body.source === 'accounts' ? [...new Set(body.accountIds ?? [])] : [];
     if (body.source === 'accounts' && (!accountIds.length || missingAccount(accountIds, accounts))) {
       res.status(400).json({ error: 'Choose at least one linked account' });
       return;
     }
-    const doc: GoalDoc = {
+    const doc: Omit<GoalDoc, 'envId'> = {
       name: body.name, targetAmount: round2(body.targetAmount), targetDate: body.targetDate ?? null, source: body.source,
       accountIds, startingBalance: body.source === 'accounts' && body.countOnlyNew ? sumBalances(accountIds, accounts) : null,
       manualAmount: body.source === 'manual' ? round2(body.manualAmount ?? 0) : 0, contributions: [],
       createdAt: new Date().toISOString(), archived: false,
     };
-    const ref = await col.goals().add(doc);
-    res.status(201).json(goalOut({ id: ref.id, ...doc }, { today: todayStr(), accounts, snaps: [] }));
+    const id = await repo.goals.add(doc);
+    res.status(201).json(goalOut({ id, envId: repo.envId, ...doc }, { today: todayStr(), accounts, snaps: [] }));
   });
 
   r.patch('/goals/:id', async (req, res) => {
     const body = parseBody(patchSchema, req, res);
     if (!body) return;
-    const ref = col.goals().doc(String(req.params.id));
-    const snap = await ref.get();
-    if (!snap.exists) { res.status(404).json({ error: 'Goal not found' }); return; }
-    const old = snap.data() as GoalDoc;
-    const accounts = await loadAccounts();
+    const repo = req.repo!;
+    const id = String(req.params.id);
+    const found = await repo.goals.get(id);
+    if (!found) { res.status(404).json({ error: 'Goal not found' }); return; }
+    const { id: _id, ...old } = found;
+    const accounts = await loadAccounts(repo);
     const next: GoalDoc = { ...old, contributions: old.contributions ?? [] };
     if (body.name !== undefined) next.name = body.name;
     if (body.targetAmount !== undefined) next.targetAmount = round2(body.targetAmount);
@@ -138,30 +142,28 @@ export function goalsRouter(): Router {
       next.accountIds = [];
       next.startingBalance = null;
     }
-    await ref.set(next);
-    res.json(goalOut({ id: ref.id, ...next }, { today: todayStr(), accounts, snaps: [] }));
+    await repo.goals.set(id, next);
+    res.json(goalOut({ id, ...next }, { today: todayStr(), accounts, snaps: [] }));
   });
 
   r.delete('/goals/:id', async (req, res) => {
-    const ref = col.goals().doc(String(req.params.id));
-    if (!(await ref.get()).exists) { res.status(404).json({ error: 'Goal not found' }); return; }
-    await ref.delete();
+    if (!(await req.repo!.goals.delete(String(req.params.id)))) { res.status(404).json({ error: 'Goal not found' }); return; }
     res.json({ ok: true });
   });
 
   r.post('/goals/:id/contribute', async (req, res) => {
     const body = parseBody(contributeSchema, req, res);
     if (!body) return;
-    const ref = col.goals().doc(String(req.params.id));
-    const snap = await ref.get();
-    if (!snap.exists) { res.status(404).json({ error: 'Goal not found' }); return; }
-    const g = snap.data() as GoalDoc;
+    const repo = req.repo!;
+    const id = String(req.params.id);
+    const g = await repo.goals.get(id);
+    if (!g) { res.status(404).json({ error: 'Goal not found' }); return; }
     if (g.source !== 'manual') { res.status(400).json({ error: 'Only manual goals take contributions' }); return; }
     const today = todayStr();
     const contributions = [...(g.contributions ?? []), { date: body.date ?? today, amount: round2(body.amount) }];
     if (manualCurrent({ ...g, contributions }) < 0) { res.status(400).json({ error: 'Withdrawal is more than the saved amount' }); return; }
-    await ref.set({ contributions }, { merge: true });
-    res.json(goalOut({ id: ref.id, ...g, contributions }, { today, accounts: [], snaps: [] }));
+    await repo.goals.merge(id, { contributions });
+    res.json(goalOut({ ...g, contributions }, { today, accounts: [], snaps: [] }));
   });
 
   return r;

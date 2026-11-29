@@ -1,5 +1,6 @@
 import type { Transaction as PlaidTx, RemovedTransaction, AccountBase } from 'plaid';
-import { col, db, AccountDoc, ItemDoc, TransactionDoc } from './db';
+import { db, AccountDoc, ItemDoc, TransactionDoc } from './db';
+import { EnvRepo, findItemAnyEnv, listAllItems } from './envRepo';
 import { decryptToken } from './crypto';
 import { plaid, plaidErrorCode, logPlaidError } from './plaid';
 import { accountGroup, kindOf, mapCategory, normalizeMerchant, GROUP_ORDER, LIABILITY_GROUPS, Group } from './categories';
@@ -79,13 +80,14 @@ export async function commitOps(ops: WriteOp[], size = BATCH_LIMIT): Promise<voi
 /** Pure: build the Firestore doc for a Plaid transaction, keeping a hand-set category. */
 export function buildTransactionDoc(
   tx: PlaidTx,
-  ctx: { itemId: string; existingUserCategory?: string | null; merchantRule?: string | null; now?: string },
+  ctx: { envId: string; itemId: string; existingUserCategory?: string | null; merchantRule?: string | null; now?: string },
 ): TransactionDoc {
   const pfc = tx.personal_finance_category;
   const mapped = mapCategory(pfc?.primary, pfc?.detailed);
   const userCategory = ctx.existingUserCategory || null;
   const category = userCategory || ctx.merchantRule || mapped;
   return {
+    envId: ctx.envId,
     itemId: ctx.itemId,
     accountId: tx.account_id,
     date: tx.date,
@@ -107,13 +109,17 @@ export function buildTransactionDoc(
 // ---- locking / debounce -------------------------------------------------
 
 const inFlight = new Map<string, Promise<SyncResult>>();
-let allInFlight: Promise<void> | null = null;
-let lastManualSyncAt = 0;
+/** One run at a time per environment ('*' = the scheduled run over every environment). */
+const allInFlight = new Map<string, Promise<void>>();
+const lastManualSyncAt = new Map<string, number>();
 export const SYNC_DEBOUNCE_MS = 60_000;
 
 export interface SyncResult { itemId: string; status: ItemDoc['status']; added: number; modified: number; removed: number }
 
-/** Sync one item; concurrent calls for the same item share a single run. */
+/**
+ * Sync one item; concurrent calls for the same item share a single run. The environment comes from the stored item
+ * (webhooks and the scheduler have no session), and every write below inherits it. Unknown or un-stamped items are a no-op.
+ */
 export function syncItem(itemId: string): Promise<SyncResult> {
   const running = inFlight.get(itemId);
   if (running) return running;
@@ -122,39 +128,49 @@ export function syncItem(itemId: string): Promise<SyncResult> {
   return p;
 }
 
-/** Sync every item, then write the net-worth snapshot. Concurrent calls share one run. */
-export function syncAll(): Promise<void> {
-  if (allInFlight) return allInFlight;
-  allInFlight = (async () => {
-    const items = await col.items().get();
-    for (const doc of items.docs) await syncItem(doc.id);
-    await writeSnapshot();
-  })().finally(() => { allInFlight = null; });
-  return allInFlight;
+/**
+ * Sync every item of one environment (`envId`) or of all of them (scheduled run), then write the net-worth snapshot of
+ * each environment that was synced. Concurrent calls with the same scope share one run.
+ */
+export function syncAll(envId?: string): Promise<void> {
+  const key = envId ?? '*';
+  const running = allInFlight.get(key);
+  if (running) return running;
+  const p = (async () => {
+    const items = envId
+      ? (await new EnvRepo(envId).items.list()).map((i) => ({ id: i.id, envId }))
+      : await listAllItems();
+    for (const it of items) await syncItem(it.id);
+    const envIds = envId ? [envId] : [...new Set(items.map((i) => i.envId))];
+    for (const e of envIds) await writeSnapshot(new EnvRepo(e));
+  })().finally(() => { allInFlight.delete(key); });
+  allInFlight.set(key, p);
+  return p;
 }
 
-/** For POST /api/sync: returns false (skipped) if a manual sync ran within the debounce window. */
-export function claimManualSync(now = Date.now()): boolean {
-  if (now - lastManualSyncAt < SYNC_DEBOUNCE_MS) return false;
-  lastManualSyncAt = now;
+/** For POST /api/sync: returns false (skipped) if this environment ran a manual sync within the debounce window. */
+export function claimManualSync(envId: string, now = Date.now()): boolean {
+  if (now - (lastManualSyncAt.get(envId) ?? 0) < SYNC_DEBOUNCE_MS) return false;
+  lastManualSyncAt.set(envId, now);
   return true;
 }
 export function _resetSyncState(): void {
-  inFlight.clear(); allInFlight = null; lastManualSyncAt = 0;
+  inFlight.clear(); allInFlight.clear(); lastManualSyncAt.clear();
 }
 
 // ---- the sync itself ------------------------------------------------------
 
 async function doSyncItem(itemId: string): Promise<SyncResult> {
-  const itemRef = col.items().doc(itemId);
-  const snap = await itemRef.get();
   const result: SyncResult = { itemId, status: 'ok', added: 0, modified: 0, removed: 0 };
-  if (!snap.exists) return result;
-  const item = snap.data() as ItemDoc;
+  const found = await findItemAnyEnv(itemId);
+  if (!found) return result;
+  const repo = new EnvRepo(found.envId);
+  const itemRef = repo.items.ref(itemId);
+  const item = found.item;
 
   try {
     const accessToken = await decryptToken(item.accessTokenEnc);
-    const accounts = await upsertAccounts(itemId, item.institutionName, accessToken);
+    const accounts = await upsertAccounts(repo, itemId, item.institutionName, accessToken);
 
     const changes = await collectChanges(
       async (cursor) => (await plaid().transactionsSync({
@@ -165,7 +181,7 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
       })).data as unknown as SyncPage,
       item.cursor,
     );
-    await applyChanges(itemId, changes);
+    await applyChanges(repo, itemId, changes);
     result.added = changes.added.length;
     result.modified = changes.modified.length;
     result.removed = changes.removed.length;
@@ -173,7 +189,7 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
     // Cursor is saved only after all writes succeeded.
     await itemRef.set({ cursor: changes.nextCursor }, { merge: true });
 
-    await refreshRecurring(itemId, accessToken, accounts);
+    await refreshRecurring(repo, itemId, accessToken, accounts);
 
     await itemRef.set({ status: 'ok', error: null, lastSyncAt: new Date().toISOString() }, { merge: true });
     result.status = 'ok';
@@ -191,15 +207,15 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
   return result;
 }
 
-async function upsertAccounts(itemId: string, institutionName: string, accessToken: string): Promise<string[]> {
+async function upsertAccounts(repo: EnvRepo, itemId: string, institutionName: string, accessToken: string): Promise<string[]> {
   const res = await plaid().accountsGet({ access_token: accessToken });
   const list: AccountBase[] = res.data.accounts;
-  const refs = list.map((a) => col.accounts().doc(a.account_id));
-  const existing = refs.length ? await db().getAll(...refs) : [];
+  const { own, foreign } = await repo.accounts.getMany(list.map((a) => a.account_id));
   const now = new Date().toISOString();
-  const ops: WriteOp[] = list.map((a, i) => {
-    const prev = existing[i].exists ? (existing[i].data() as AccountDoc) : undefined;
+  const ops: WriteOp[] = list.filter((a) => !foreign.has(a.account_id)).map((a) => {
+    const prev = own.get(a.account_id);
     const data: AccountDoc = {
+      envId: repo.envId,
       itemId,
       institutionName,
       name: a.name,
@@ -215,37 +231,38 @@ async function upsertAccounts(itemId: string, institutionName: string, accessTok
       hidden: prev?.hidden ?? false,
       updatedAt: now,
     };
-    return { type: 'set', ref: refs[i], data };
+    return { type: 'set', ref: repo.accounts.ref(a.account_id), data };
   });
   await commitOps(ops);
   return list.map((a) => a.account_id);
 }
 
-async function loadMerchantRules(): Promise<Map<string, string>> {
-  const snap = await col.merchantRules().get();
-  return new Map(snap.docs.map((d) => [d.id, String(d.data().category)]));
+async function loadMerchantRules(repo: EnvRepo): Promise<Map<string, string>> {
+  return new Map((await repo.merchantRules.list()).map((d) => [d.id, String(d.category)]));
 }
 
-async function applyChanges(itemId: string, c: Changes): Promise<void> {
+async function applyChanges(repo: EnvRepo, itemId: string, c: Changes): Promise<void> {
   const upserts = [...c.added, ...c.modified];
-  const rules = upserts.length ? await loadMerchantRules() : new Map<string, string>();
+  const rules = upserts.length ? await loadMerchantRules(repo) : new Map<string, string>();
   const ops: WriteOp[] = [];
 
   for (const part of chunk(upserts, BATCH_LIMIT)) {
-    const refs = part.map((t) => col.transactions().doc(t.transaction_id));
-    const existing = await db().getAll(...refs);
-    part.forEach((tx, i) => {
-      const prev = existing[i].exists ? (existing[i].data() as TransactionDoc) : undefined;
+    const { own, foreign } = await repo.transactions.getMany(part.map((t) => t.transaction_id));
+    for (const tx of part) {
+      if (foreign.has(tx.transaction_id)) continue; // never overwrite another environment's document
+      const prev = own.get(tx.transaction_id);
       const rule = rules.get(normalizeMerchant(tx.merchant_name || tx.name)) ?? null;
       ops.push({
         type: 'set',
-        ref: refs[i],
-        data: buildTransactionDoc(tx, { itemId, existingUserCategory: prev?.userCategory, merchantRule: rule }),
+        ref: repo.transactions.ref(tx.transaction_id),
+        data: buildTransactionDoc(tx, { envId: repo.envId, itemId, existingUserCategory: prev?.userCategory, merchantRule: rule }),
       });
-    });
+    }
   }
-  for (const r of c.removed) {
-    if (r.transaction_id) ops.push({ type: 'delete', ref: col.transactions().doc(r.transaction_id) });
+  const removedIds = c.removed.map((r) => r.transaction_id).filter((x): x is string => !!x);
+  for (const part of chunk(removedIds, BATCH_LIMIT)) {
+    const { own } = await repo.transactions.getMany(part);
+    for (const id of part) if (own.has(id)) ops.push({ type: 'delete', ref: repo.transactions.ref(id) });
   }
   await commitOps(ops);
 }
@@ -267,11 +284,12 @@ export function mapStream(s: any, direction: 'in' | 'out') {
   };
 }
 
-async function refreshRecurring(itemId: string, accessToken: string, accountIds: string[]): Promise<void> {
+async function refreshRecurring(repo: EnvRepo, itemId: string, accessToken: string, accountIds: string[]): Promise<void> {
   if (!accountIds.length) return;
   try {
     const res = await plaid().transactionsRecurringGet({ access_token: accessToken, account_ids: accountIds });
-    await col.recurring().doc(itemId).set({
+    await repo.recurring.ref(itemId).set({
+      envId: repo.envId,
       inflow: res.data.inflow_streams.map((s) => mapStream(s, 'in')),
       outflow: res.data.outflow_streams.map((s) => mapStream(s, 'out')),
       updatedAt: new Date().toISOString(),
@@ -306,11 +324,10 @@ export function computeTotals(accounts: { group: string; current: number; hidden
   return { netWorth: round2(assets - liabilities), assets: round2(assets), liabilities: round2(liabilities), groups };
 }
 
-export async function writeSnapshot(date: string = todayStr()): Promise<void> {
-  const snap = await col.accounts().get();
-  const accounts = snap.docs.map((d) => ({ id: d.id, ...(d.data() as AccountDoc) }));
+export async function writeSnapshot(repo: EnvRepo, date: string = todayStr()): Promise<void> {
+  const accounts = await repo.accounts.list();
   const totals = computeTotals(accounts);
   // Per-account balances (all accounts, hidden included) let savings goals estimate their recent rate.
   const balances = Object.fromEntries(accounts.map((a) => [a.id, a.current]));
-  await col.snapshots().doc(date).set({ date, ...totals, balances });
+  await repo.snapshots.set(date, { date, ...totals, balances });
 }

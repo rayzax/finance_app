@@ -5,9 +5,10 @@ import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app';
 import { COOKIE_NAME, PENDING_COOKIE_NAME, createPendingToken, createSessionToken } from './lib/auth';
+import { MemoryEnvironmentStore } from './lib/environments';
 import { MemoryUserStore, type StoredUser } from './lib/users';
 import {
-  BCRYPT_TEST_COST, CSRF, SECRET, baseEnv, restoreEnv, saveEnv, seedUser, sessionCookie, setEnv,
+  BCRYPT_TEST_COST, CSRF, PASSWORD, SECRET, baseEnv, restoreEnv, saveEnv, seedUser, sessionCookie, setEnv,
 } from './testHelpers';
 
 // Everything here is answered without Firestore: auth and CSRF run against an in-memory user store, and the
@@ -24,7 +25,7 @@ afterAll(restoreEnv);
 
 // Fresh app + store per test: rate limiters are per app instance.
 let app: ReturnType<typeof createApp>;
-const mkApp = (extra: Parameters<typeof createApp>[0] = {}) => createApp({ userStore: store, bcryptCost: BCRYPT_TEST_COST, ...extra });
+const mkApp = (extra: Parameters<typeof createApp>[0] = {}) => createApp({ userStore: store, envStore: new MemoryEnvironmentStore(), bcryptCost: BCRYPT_TEST_COST, ...extra });
 beforeEach(async () => {
   baseEnv();
   store = new MemoryUserStore();
@@ -161,7 +162,7 @@ describe('production cookie flags', () => {
   it('marks the pending cookie Secure, HttpOnly and SameSite=Strict in production', async () => {
     baseEnv({ NODE_ENV: 'production' });
     const prodApp = mkApp();
-    const res = await request(prodApp).post('/api/auth/login').set(CSRF).send({ username: 'alice', password: 'correct horse battery staple' });
+    const res = await request(prodApp).post('/api/auth/login').set(CSRF).send({ username: 'alice', password: PASSWORD });
     expect(res.status).toBe(200);
     const cookie = [res.headers['set-cookie']].flat().find((c) => c.startsWith(`${PENDING_COOKIE_NAME}=`))!;
     expect(cookie).toMatch(/;\s*Secure/i);

@@ -140,7 +140,7 @@ export default function Login() {
           <div style={{ textAlign: 'center' }}>
             <h2 className="serif" style={{ fontSize: 24, fontWeight: 600 }}>Choose a new password</h2>
           </div>
-          <ChangePasswordForm forced pending onDone={afterChange} onExpired={() => backToPassword('Your sign-in timed out. Start again.')} />
+          <ChangePasswordForm forced pending username={username.trim().toLowerCase()} onDone={afterChange} onExpired={() => backToPassword('Your sign-in timed out. Start again.')} />
         </div>
       )}
 

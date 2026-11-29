@@ -2,7 +2,8 @@ import { Router, raw } from 'express';
 import rateLimit from 'express-rate-limit';
 import { CountryCode, Products } from 'plaid';
 import { z } from 'zod';
-import { col, ItemDoc } from '../lib/db';
+import type { ItemDoc } from '../lib/db';
+import { EnvRepo, findItemAnyEnv } from '../lib/envRepo';
 import { decryptToken, encryptToken } from '../lib/crypto';
 import { getConfig } from '../lib/config';
 import { plaid, logPlaidError, redactPlaidError } from '../lib/plaid';
@@ -22,10 +23,10 @@ const plaidKeyFetcher: KeyFetcher = async (kid) => {
 };
 
 /** Creates an item from a Plaid public_token: exchange, encrypt, store, initial sync. */
-export async function createItemFromPublicToken(publicToken: string, institution: { institution_id?: string | null; name: string }): Promise<string> {
+export async function createItemFromPublicToken(repo: EnvRepo, publicToken: string, institution: { institution_id?: string | null; name: string }): Promise<string> {
   const ex = await plaid().itemPublicTokenExchange({ public_token: publicToken });
   const itemId = ex.data.item_id;
-  const doc: ItemDoc = {
+  const doc: Omit<ItemDoc, 'envId'> = {
     institutionId: institution.institution_id ?? undefined,
     institutionName: institution.name,
     accessTokenEnc: await encryptToken(ex.data.access_token),
@@ -36,7 +37,7 @@ export async function createItemFromPublicToken(publicToken: string, institution
     createdAt: new Date().toISOString(),
     lastSyncAt: null,
   };
-  await col.items().doc(itemId).set(doc);
+  await repo.items.set(itemId, doc); // stamps the session's environment; refuses an item id another environment already owns
   await syncItem(itemId); // never throws; records status on the item
   return itemId;
 }
@@ -50,7 +51,7 @@ export function plaidRouter(): Router {
     if (!body) return;
     const cfg = getConfig();
     const base = {
-      user: { client_user_id: 'owner' },
+      user: { client_user_id: `env-${req.repo!.envId}` },
       client_name: 'Reserve',
       language: 'en',
       country_codes: [CountryCode.Us],
@@ -58,17 +59,15 @@ export function plaidRouter(): Router {
     };
     try {
       if (body.itemId) {
-        const ref = col.items().doc(body.itemId);
-        const snap = await ref.get();
-        if (!snap.exists) { res.status(404).json({ error: 'Item not found' }); return; }
-        const item = snap.data() as ItemDoc;
+        const item = await req.repo!.items.get(body.itemId);
+        if (!item) { res.status(404).json({ error: 'Item not found' }); return; }
         const r2 = await plaid().linkTokenCreate({
           ...base,
           access_token: await decryptToken(item.accessTokenEnc),
           ...(item.newAccountsAvailable ? { update: { account_selection_enabled: true } } : {}),
         });
         // The user is acting on the "new accounts" prompt; clear the flag.
-        if (item.newAccountsAvailable) await ref.set({ newAccountsAvailable: false }, { merge: true });
+        if (item.newAccountsAvailable) await req.repo!.items.merge(body.itemId, { newAccountsAvailable: false });
         res.json({ link_token: r2.data.link_token });
         return;
       }
@@ -88,7 +87,7 @@ export function plaidRouter(): Router {
     const body = parseBody(exchangeSchema, req, res);
     if (!body) return;
     try {
-      const itemId = await createItemFromPublicToken(body.public_token, body.institution);
+      const itemId = await createItemFromPublicToken(req.repo!, body.public_token, body.institution);
       res.json({ ok: true, itemId });
     } catch (e) {
       logPlaidError('exchange', e);
@@ -139,20 +138,21 @@ export function webhookRouter(deps: WebhookDeps = {}): Router {
 }
 
 async function handleWebhook(p: any, itemId: string, doSync: (id: string) => Promise<unknown>): Promise<void> {
-  const ref = col.items().doc(itemId);
-  const snap = await ref.get();
-  if (!snap.exists) return;
+  // No session here: the environment is whatever the stored item says.
+  const found = await findItemAnyEnv(itemId);
+  if (!found) return;
+  const items = new EnvRepo(found.envId).items;
   const type = p.webhook_type;
   const code = p.webhook_code;
   if (type === 'TRANSACTIONS' && code === 'SYNC_UPDATES_AVAILABLE') {
     await doSync(itemId);
   } else if (type === 'ITEM') {
     if (code === 'ERROR' || code === 'PENDING_EXPIRATION' || code === 'PENDING_DISCONNECT') {
-      await ref.set({ status: 'login_required', error: 'Login required' }, { merge: true });
+      await items.merge(itemId, { status: 'login_required', error: 'Login required' });
     } else if (code === 'NEW_ACCOUNTS_AVAILABLE') {
-      await ref.set({ newAccountsAvailable: true }, { merge: true });
+      await items.merge(itemId, { newAccountsAvailable: true });
     } else if (code === 'LOGIN_REPAIRED') {
-      await ref.set({ status: 'ok', error: null }, { merge: true });
+      await items.merge(itemId, { status: 'ok', error: null });
       await doSync(itemId);
     }
   }

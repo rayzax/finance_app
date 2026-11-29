@@ -7,7 +7,8 @@ import { newUserDoc, type MemoryUserStore, type Role, type StoredUser } from './
 
 export const SECRET = 'test-session-secret-'.padEnd(64, 'x');
 export const DEV_KEY = 'ab'.repeat(32);
-export const PASSWORD = 'correct horse battery staple';
+export const PASSWORD = 'Maple-Lantern-Quartz-42-Bridge!';
+export const HOME = 'home';
 export const CSRF = { 'X-Requested-With': 'reserve' };
 export const BCRYPT_TEST_COST = 4;
 
@@ -48,11 +49,15 @@ export const hashPw = (pw = PASSWORD) => bcrypt.hashSync(pw, BCRYPT_TEST_COST);
 /** Insert a user straight into the fake store. With mfa=true it has TOTP enabled and a known secret. */
 export async function seedUser(
   store: MemoryUserStore,
-  opts: { username?: string; displayName?: string; role?: Role; password?: string; mfa?: boolean; mustChangePassword?: boolean; now?: Date } = {},
+  opts: {
+    username?: string; displayName?: string; role?: Role; envId?: string; memberships?: Record<string, Role>; platformOwner?: boolean;
+    password?: string; mfa?: boolean; mustChangePassword?: boolean; now?: Date;
+  } = {},
 ): Promise<{ user: StoredUser; totpSecret: string; password: string }> {
   const password = opts.password ?? PASSWORD;
   const doc = newUserDoc({
-    username: opts.username ?? 'alice', displayName: opts.displayName ?? 'Alice Smith', role: opts.role ?? 'member',
+    username: opts.username ?? 'alice', displayName: opts.displayName ?? 'Alice Smith',
+    memberships: opts.memberships ?? { [opts.envId ?? HOME]: opts.role ?? 'member' }, platformOwner: opts.platformOwner ?? false,
     passwordHash: hashPw(password), mustChangePassword: opts.mustChangePassword ?? false, createdBy: null, now: opts.now ?? new Date(),
   });
   const totpSecret = generateTotpSecret();

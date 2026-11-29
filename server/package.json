@@ -12,7 +12,8 @@
     "dev": "tsx watch src/index.ts",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "hash-password": "tsx scripts/hash-password.ts"
+    "hash-password": "tsx scripts/hash-password.ts",
+    "admin": "tsx src/cli/admin.ts"
   },
   "dependencies": {
     "@google-cloud/firestore": "^9.4.1",

@@ -1,12 +1,11 @@
 import { Router } from 'express';
-import { col, ItemDoc } from '../lib/db';
+import type { EnvRepo } from '../lib/envRepo';
 import { claimManualSync, syncAll, syncItem, writeSnapshot } from '../lib/sync';
 
-export async function latestSyncAt(): Promise<string | null> {
-  const snap = await col.items().get();
+export async function latestSyncAt(repo: EnvRepo): Promise<string | null> {
   let best: string | null = null;
-  for (const d of snap.docs) {
-    const t = (d.data() as ItemDoc).lastSyncAt;
+  for (const i of await repo.items.list()) {
+    const t = i.lastSyncAt;
     if (t && (!best || t > best)) best = t;
   }
   return best;
@@ -14,23 +13,24 @@ export async function latestSyncAt(): Promise<string | null> {
 
 export function syncRouter(): Router {
   const r = Router();
-  r.post('/sync', async (_req, res) => {
-    if (!claimManualSync()) {
-      res.json({ ok: true, skipped: true, lastSyncAt: await latestSyncAt() });
+  r.post('/sync', async (req, res) => {
+    const repo = req.repo!;
+    if (!claimManualSync(repo.envId)) {
+      res.json({ ok: true, skipped: true, lastSyncAt: await latestSyncAt(repo) });
       return;
     }
-    await syncAll();
-    res.json({ ok: true, lastSyncAt: await latestSyncAt() });
+    await syncAll(repo.envId); // this environment's items only
+    res.json({ ok: true, lastSyncAt: await latestSyncAt(repo) });
   });
 
   // Per-item sync, never debounced: used after a Plaid Link update-mode (reconnect) success.
   r.post('/items/:id/sync', async (req, res) => {
+    const repo = req.repo!;
     const id = String(req.params.id);
-    const ref = col.items().doc(id);
-    if (!(await ref.get()).exists) { res.status(404).json({ error: 'Item not found' }); return; }
+    if (!(await repo.items.get(id))) { res.status(404).json({ error: 'Item not found' }); return; }
     const result = await syncItem(id);
-    await writeSnapshot();
-    const item = (await ref.get()).data() as ItemDoc;
+    await writeSnapshot(repo);
+    const item = (await repo.items.get(id))!;
     res.json({ ok: true, status: result.status, lastSyncAt: item.lastSyncAt ?? null });
   });
   return r;

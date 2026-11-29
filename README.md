@@ -1,6 +1,6 @@
 # Reserve
 
-A private personal finance app for one household (iPhone-first PWA) on GCP. Bank data comes from Plaid. React + Vite frontend and an Express API ship as one container on Cloud Run. Everything is Terraform, and deploys are one click from GitHub Actions with no JSON keys.
+A private personal finance app for one or more households (iPhone-first PWA) on GCP. Each household is an isolated *environment* with its own Plaid connections and data. Bank data comes from Plaid. React + Vite frontend and an Express API ship as one container on Cloud Run. Everything is Terraform, and deploys are one click from GitHub Actions with no JSON keys.
 
 ## Deploy to a fresh GCP project
 
@@ -64,16 +64,39 @@ scripts/dev.sh
 
 `scripts/dev.sh` starts the emulator (:8081), the API (:8080, `tsx watch`) and Vite (:5173, proxying `/api`), and stops them all on Ctrl-C. With `KMS_KEY_NAME` unset, Plaid tokens are encrypted with AES-256-GCM using `DEV_ENCRYPTION_KEY`. In non-production, `POST /api/dev/seed` links a Plaid sandbox item.
 
+## Environments (households)
+
+One deployment can serve several households, e.g. you and your partner in one, your parents in another. Each **environment** has its own bank connections, accounts, transactions, budgets, goals and recurring costs; nobody can see another environment's data (every query and write is scoped by the session's environment inside `server/src/lib/envRepo.ts`).
+
+- **People and roles.** A person can belong to several environments, with a role in each: *admin* (manages that environment's people: add, set role, reset password/two-step, remove, and rename) or *member*. Anyone in more than one environment gets a switcher in Settings > Environment (the choice is remembered at next sign-in).
+- **Platform owner** (you, the bootstrap user). Settings > Environments: create an environment and name its first admin (a temporary password is shown once), rename, delete empty ones, and the owner can disable accounts or reset credentials for people who are in several environments. The platform owner has **no** access to a household's finances unless they are a member of it. Environment admins can only remove someone from *their* environment; disabling an account is the platform owner's job.
+- **Plaid.** Link a bank inside an environment and the item belongs to it. Webhooks and the scheduled sync find the item and write only into its environment.
+- **Upgrading from the single shared household.** The first start of the new version migrates in place (see `docs/CONTRACT.md`, "Environments migration"): a "Home" environment is created, existing people become its members, the bootstrap user becomes platform owner and all existing data is stamped as Home's. It is idempotent. **Take a Firestore export first** (`gcloud firestore export gs://<bucket> --database=finance`), because snapshots, merchant rules and budget settings are re-keyed.
+- A signed-in person with no environment sees a clear "No environment yet" screen.
+
+## Password policy
+
+Server-enforced (and mirrored with a live checklist in the app), following NIST SP 800-53 IA-5(1) / SP 800-63B plus a complexity rule: 16 to 128 characters (any Unicode, spaces allowed, never truncated), at least one uppercase, lowercase, digit and symbol, not on a bundled list of common passwords (`server/data/common-passwords.txt`), no username / display name / "reserve" / "finance" / "slotted" inside it, no runs of 4+ identical characters or simple sequences, and not your current password. There is no forced rotation. Generated temporary passwords are 20 characters from a CSPRNG and satisfy the policy. Existing accounts whose password fails the policy are asked to choose a new one at their next sign-in.
+
 ## Accounts & MFA
 
-Everyone in the household sees the same finance data; accounts only control who can sign in. Roles: `admin` (can manage people) and `member` (can use the whole app). **TOTP two-step sign-in is required for every account.**
+Accounts only control who can sign in; what they see depends on their environment. **TOTP two-step sign-in is required for every account.**
 
-- **First sign-in (bootstrap).** While the `users` collection is empty, signing in as `BOOTSTRAP_ADMIN_USERNAME` (default `drew`) with the password behind `APP_PASSWORD_HASH` creates that account as an admin (`BOOTSTRAP_ADMIN_NAME`, default `Drew`) and goes straight to authenticator setup. Scan the QR code, enter the code, and save the ten recovery codes (shown once). Once any user exists, `APP_PASSWORD_HASH` is ignored for login; leave the secret in place, nothing in the infra changes.
-- **Adding people.** Settings > People > Add person (admins only). You get a generated temporary password to pass on out of band. At their first sign-in they must choose their own password first and only then set up their authenticator, so whoever issued the temporary password cannot enrol a device on that account.
-- **Lost phone.** Sign in with a recovery code (each works once), or an admin uses People > Reset two-step sign-in, and the person re-enrolls at next sign-in. Admins can also reset a password. Anyone can change their display name under Settings > Your name. Settings > Recovery codes issues a fresh set (needs a current authenticator code).
-- **Revoking access.** Disabling, deleting or resetting a person (and changing a password) bumps their `sessionVersion`, which signs out every device within 30 seconds at most. Rotating `SESSION_SECRET` still signs out everyone.
-- **Storage.** `users/{id}` plus `usernames/{username}` (uniqueness, via a transaction). Passwords are bcrypt cost 12. TOTP secrets are encrypted with the same KMS key as the Plaid tokens (`kms:` prefix; AES-GCM with `DEV_ENCRYPTION_KEY` in dev). Recovery codes are stored only as HMAC-SHA256 hashes keyed from `SESSION_SECRET` (so rotating that secret also invalidates unused recovery codes). Auth events are logged as structured JSON (ids, usernames, IP), never passwords, codes or secrets.
-- **Not recoverable by design:** if the only admin loses both their authenticator and their recovery codes, delete the `users` and `usernames` documents in Firestore; the bootstrap login then works again.
+- **First sign-in (bootstrap).** While the `users` collection is empty, signing in as `BOOTSTRAP_ADMIN_USERNAME` (default `drew`) with the password behind `APP_PASSWORD_HASH` creates the environment "Home" and that account as platform owner and admin of it (`BOOTSTRAP_ADMIN_NAME`, default `Drew`), and goes to authenticator setup (after a password change first, if that password does not meet the policy). Scan the QR code, enter the code, and save the ten recovery codes (shown once). Once any user exists, `APP_PASSWORD_HASH` is ignored for login; leave the secret in place, nothing in the infra changes.
+- **Adding people.** Settings > People > Add person (environment admins). New usernames get a generated temporary password to pass on out of band; at first sign-in they choose their own password first and only then set up their authenticator, so whoever issued the temporary password cannot enrol a device on that account. An existing username (say, from another household) is just added to this environment and keeps its own credentials.
+- **Lost phone.** Sign in with a recovery code (each works once), or an environment admin uses People > Reset two-step sign-in, and the person re-enrolls at next sign-in. Admins can also reset a password. For people in more than one environment only the platform owner (or the CLI below) can reset. Anyone can change their display name under Settings > Your name; Settings > Recovery codes issues a fresh set (needs a current authenticator code).
+- **Revoking access.** Resetting or disabling a person (and changing a password) bumps their `sessionVersion`, which signs out every device within 30 seconds at most. Removing someone from an environment ends their access to it within the same window. Rotating `SESSION_SECRET` still signs out everyone.
+- **Storage.** `users/{id}` (with `memberships`, `platformOwner`) plus `usernames/{username}` (uniqueness, via a transaction). Passwords are bcrypt cost 12 over a SHA-256 prehash (so the whole password counts). TOTP secrets are encrypted with the same KMS key as the Plaid tokens (`kms:` prefix; AES-GCM with `DEV_ENCRYPTION_KEY` in dev). Recovery codes are stored only as HMAC-SHA256 hashes keyed from `SESSION_SECRET`. Auth events are logged as structured JSON (ids, usernames, IP), never passwords, codes or secrets.
+
+## Break-glass admin CLI (forgotten password, lost MFA)
+
+```bash
+gcloud auth application-default login                       # once; your own Google account, no keys
+scripts/admin.sh <project-id> list-users                    # username, platformOwner, memberships, mfaEnrolled, disabled
+scripts/admin.sh <project-id> reset-password drew --reset-mfa   # prints a temporary password ONCE on stdout
+scripts/admin.sh <project-id> migrate                       # the environments migration (also runs at server start)
+```
+It talks straight to production Firestore as you (needs Firestore access on the project), asks you to type the project id before changing anything (skip with `--yes`), forces a password change at next sign-in, clears lockouts, and with `--reset-mfa` clears the authenticator and recovery codes. If there are no users at all it creates the username as platform owner and admin of "Home". Each run is logged and written to the `adminAudit` collection. See `scripts/admin.sh` for details.
 
 ## Plaid environments
 
@@ -82,7 +105,7 @@ Everyone in the household sees the same finance data; accounts only control who 
 
 ## Security model
 
-- Named accounts with required TOTP MFA (see [Accounts & MFA](#accounts--mfa)); HS256 session JWT in an `httpOnly; Secure; SameSite=Strict` cookie (30 days), revocable per user. Login is limited to 5 failed attempts per 15 minutes per IP and 10 per account. State-changing requests also need `X-Requested-With: reserve`.
+- Named accounts with required TOTP MFA (see [Accounts & MFA](#accounts--mfa)) and a NIST-aligned password policy; households are isolated from each other (see [Environments](#environments-households)); HS256 session JWT in an `httpOnly; Secure; SameSite=Strict` cookie (30 days), revocable per user. Login is limited to 5 failed attempts per 15 minutes per IP and 10 per account. State-changing requests also need `X-Requested-With: reserve`.
 - `helmet` with a CSP limited to what Plaid Link needs, plus HSTS.
 - Plaid webhooks are verified (ES256 JWT, `iat` age, SHA-256 of the raw body). `/api/internal/sync` accepts only an OIDC token from the scheduler service account with the service URL as audience.
 - Plaid `access_token`s are encrypted with Cloud KMS (key `plaid-tokens`, 90-day rotation) before they reach Firestore, and are never sent to the browser or logged.
@@ -98,8 +121,8 @@ Only these services are used: Cloud Run (min instances 0, max 2, 1 vCPU / 512Mi)
 ## Layout
 
 ```
-web/      React + Vite PWA          server/   Express API
-infra/    Terraform                 scripts/  bootstrap, set-secrets, dev
+web/      React + Vite PWA          server/   Express API (+ src/cli/admin.ts)
+infra/    Terraform                 scripts/  bootstrap, set-secrets, dev, admin
 Dockerfile  .github/workflows/deploy.yml  .env.example
 ```
 

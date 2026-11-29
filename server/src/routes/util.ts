@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { ZodType } from 'zod';
-import { col, AccountDoc } from '../lib/db';
+import type { AccountDoc } from '../lib/db';
+import type { EnvRepo } from '../lib/envRepo';
 
 /** Parse a request body with zod; on failure respond 400 and return undefined. */
 export function parseBody<T>(schema: ZodType<T>, req: Request, res: Response): T | undefined {
@@ -12,9 +13,8 @@ export function parseBody<T>(schema: ZodType<T>, req: Request, res: Response): T
   return r.data;
 }
 
-export async function loadAccounts(): Promise<(AccountDoc & { id: string })[]> {
-  const snap = await col.accounts().get();
-  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as AccountDoc) }));
+export async function loadAccounts(repo: EnvRepo): Promise<(AccountDoc & { id: string })[]> {
+  return repo.accounts.list();
 }
 
 export const round2 = (n: number) => Math.round(n * 100) / 100;

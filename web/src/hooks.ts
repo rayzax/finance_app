@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from './api';
-import type { Me, Person, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxPage } from './types';
+import type { Me, Person, PlatformEnv, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxPage } from './types';
 
 export const useSummary = (range: Range) =>
   useQuery({
@@ -61,8 +61,23 @@ export function useSyncAll() {
   });
 }
 
-export const useMe = () =>
-  useQuery({ queryKey: ['me'], queryFn: () => api<Me>('/api/auth/me'), staleTime: 5 * 60_000 });
+export const useMe = (opts: { enabled?: boolean } = {}) =>
+  useQuery({ queryKey: ['me'], queryFn: () => api<Me>('/api/auth/me'), staleTime: 5 * 60_000, enabled: opts.enabled ?? true });
 
 export const usePeople = (enabled = true) =>
   useQuery({ queryKey: ['people'], queryFn: () => api<{ users: Person[] }>('/api/users'), enabled, staleTime: 0 });
+
+export const usePlatformEnvs = (enabled = true) =>
+  useQuery({ queryKey: ['platform-envs'], queryFn: () => api<{ environments: PlatformEnv[] }>('/api/platform/environments'), enabled, staleTime: 0 });
+
+/** Switch the active environment: every cached finance query belongs to the old one, so drop them all. */
+export function useSwitchEnvironment() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (envId: string) => api<{ ok: boolean }>('/api/environments/switch', { method: 'POST', body: { envId } }),
+    onSuccess: async () => {
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' });
+      await qc.invalidateQueries({ queryKey: ['me'] });
+    },
+  });
+}

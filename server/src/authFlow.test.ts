@@ -4,9 +4,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createApp } from './app';
 import { setAuditSink } from './lib/audit';
 import {
-  COOKIE_NAME, PENDING_COOKIE_NAME, createPendingToken, createSessionToken, verifyPendingToken, verifySessionToken,
+  checkPassword, COOKIE_NAME, PENDING_COOKIE_NAME, createPendingToken, createSessionToken, verifyPendingToken, verifySessionToken,
 } from './lib/auth';
 import { generateTotpSecret, hashRecoveryCode, totpAt } from './lib/totp';
+import { MemoryEnvironmentStore } from './lib/environments';
 import { MemoryUserStore, type StoredUser } from './lib/users';
 import { adminGuard } from './routes/users';
 import {
@@ -15,19 +16,22 @@ import {
 } from './testHelpers';
 
 let store: MemoryUserStore;
+let envStore: MemoryEnvironmentStore;
 let clock: number;
 let app: ReturnType<typeof createApp>;
 let logs: string[];
-const BOOT_HASH_PW = 'bootstrap password 123';
+const BOOT_HASH_PW = 'Bootstrap-Owner-Pw-2026!';
 let ipSeq = 0;
 const newIp = () => `10.1.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 
-const mk = () => createApp({ userStore: store, now: () => clock, bcryptCost: BCRYPT_TEST_COST });
+const mk = () => createApp({ userStore: store, envStore, now: () => clock, bcryptCost: BCRYPT_TEST_COST });
 beforeAll(saveEnv);
 afterAll(() => { restoreEnv(); setAuditSink(null); });
 beforeEach(() => {
   baseEnv({ APP_PASSWORD_HASH: bcrypt.hashSync(BOOT_HASH_PW, BCRYPT_TEST_COST) });
   store = new MemoryUserStore();
+  envStore = new MemoryEnvironmentStore();
+  void envStore.create('Home', null, new Date(), 'home');
   clock = Date.UTC(2026, 10, 19, 12, 0, 0);
   logs = [];
   setAuditSink((l) => logs.push(l));
@@ -58,7 +62,7 @@ async function fullLogin(username: string, password: string, secret: string): Pr
 }
 
 async function admin() {
-  const s = await seedUser(store, { username: 'root', displayName: 'Root Admin', role: 'admin', password: 'admin password 1234' });
+  const s = await seedUser(store, { username: 'root', displayName: 'Root Admin', role: 'admin', platformOwner: true, password: 'Admin-Passw0rd-Xk29!z' });
   return { ...s, cookie: sessionCookie(s.user) };
 }
 async function member(over: { username?: string; mfa?: boolean; mustChangePassword?: boolean } = {}) {
@@ -76,8 +80,9 @@ describe('bootstrap from APP_PASSWORD_HASH', () => {
     expect(cookieValue(res, COOKIE_NAME)).toBeUndefined();
     const users = await store.list();
     expect(users).toHaveLength(1);
-    expect(users[0]).toMatchObject({ username: 'drew', displayName: 'Drew', initials: 'DR', role: 'admin', totpEnabled: false, mustChangePassword: false, sessionVersion: 1 });
-    expect(await bcrypt.compare(BOOT_HASH_PW, users[0].passwordHash)).toBe(true);
+    expect(users[0]).toMatchObject({ username: 'drew', displayName: 'Drew', initials: 'DR', memberships: { home: 'admin' }, platformOwner: true, totpEnabled: false, mustChangePassword: false, sessionVersion: 1 });
+    expect(await checkPassword(BOOT_HASH_PW, users[0].passwordHash)).toBe(true);
+    expect((await envStore.get('home'))?.name).toBe('Home');
     expect(logs.some((l) => l.includes('bootstrap_admin_created'))).toBe(true);
   });
 
@@ -233,7 +238,9 @@ describe('POST /api/auth/mfa', () => {
     const me = await get('/api/auth/me', cookiePair(session));
     expect(me.body).toEqual({
       authenticated: true, mustChangePassword: false,
-      user: { id: user.id, username: 'alice', displayName: 'Alice Smith', initials: 'AS', role: 'member' },
+      user: { id: user.id, username: 'alice', displayName: 'Alice Smith', initials: 'AS', role: 'member', platformOwner: false, envId: 'home' },
+      environment: { id: 'home', name: 'Home', role: 'member' },
+      environments: [{ id: 'home', name: 'Home', role: 'member' }],
     });
     expect((await stored(user.id)).lastLoginAt).toBe(new Date(clock).toISOString());
   });
@@ -492,7 +499,7 @@ describe('TOTP enrollment', () => {
 
 describe('temporary password: change BEFORE enrolling', () => {
   const TEMP = PASSWORD;
-  const NEW = 'a brand new passphrase';
+  const NEW = 'A-Brand-New-Passphrase-7!';
   const pendingOf = (res: { headers: Record<string, unknown> }) => cookiePair(cookieValue(res, PENDING_COOKIE_NAME)!);
 
   it('login with mustChangePassword and no TOTP answers next=change_password', async () => {
@@ -533,7 +540,7 @@ describe('temporary password: change BEFORE enrolling', () => {
     expect(u).toMatchObject({ mustChangePassword: false, sessionVersion: 2, totpEnabled: false });
     expect(verifyPendingToken(pendingOf(ok).split('=')[1], SECRET)).toMatchObject({ stage: 'enroll', sv: 2 });
     // the old pending token is dead (sessionVersion moved) and cannot change the password again
-    expect((await post('/api/auth/password', { currentPassword: NEW, newPassword: 'yet another passphrase' }, pending)).status).toBe(401);
+    expect((await post('/api/auth/password', { currentPassword: NEW, newPassword: 'Yet-Another-Passphrase-8?' }, pending)).status).toBe(401);
 
     // continue: enroll with the new token and get a session without any password gate
     const enroll = pendingOf(ok);
@@ -579,8 +586,8 @@ describe('PATCH /api/auth/me (own display name)', () => {
     for (const [name, initials] of cases) {
       const res = await request(app).patch('/api/auth/me').set(CSRF).set('Cookie', cookie).send({ displayName: name });
       expect(res.status, name).toBe(200);
-      expect(res.body.user).toMatchObject({ displayName: name.trim(), initials, username: 'bob', role: 'member' });
-      expect(Object.keys(res.body.user).sort()).toEqual(['displayName', 'id', 'initials', 'role', 'username']);
+      expect(res.body.user).toMatchObject({ displayName: name.trim(), initials, username: 'bob', role: 'member', envId: 'home' });
+      expect(Object.keys(res.body.user).sort()).toEqual(['displayName', 'envId', 'id', 'initials', 'platformOwner', 'role', 'username']);
       expect((await get('/api/auth/me', cookie)).body.user.initials).toBe(initials);
     }
     expect(logs.some((l) => l.includes('"changes":["displayName"]'))).toBe(true);
@@ -596,7 +603,7 @@ describe('PATCH /api/auth/me (own display name)', () => {
     expect((await patchMe({})).status).toBe(400);
     expect((await request(app).patch('/api/auth/me').set(CSRF).send({ displayName: 'Ok' })).status).toBe(401);
     expect((await request(app).patch('/api/auth/me').set('Cookie', cookie).send({ displayName: 'Ok' })).status).toBe(403);
-    expect((await stored(user.id)).role).toBe('member');
+    expect((await stored(user.id)).memberships).toEqual({ home: 'member' });
   });
 });
 
@@ -620,13 +627,13 @@ describe('sessionVersion revocation', () => {
     const { user, totpSecret } = await member();
     const cookie = await fullLogin('bob', PASSWORD, totpSecret);
     expect((await get('/api/auth/me', cookie)).status).toBe(200);
-    expect((await patch(`/api/users/${user.id}`, { disabled: true }, adm.cookie)).status).toBe(200);
+    expect((await patch(`/api/platform/users/${user.id}`, { disabled: true }, adm.cookie)).status).toBe(200);
     expect((await get('/api/auth/me', cookie)).status).toBe(401);
     const res = await login('bob', PASSWORD);
     expect(res.status).toBe(401);
     expect(res.body).toEqual({ error: 'Invalid username or password' });
     // re-enabling must not resurrect the old cookie
-    await patch(`/api/users/${user.id}`, { disabled: false }, adm.cookie);
+    await patch(`/api/platform/users/${user.id}`, { disabled: false }, adm.cookie);
     expect((await get('/api/auth/me', cookie)).status).toBe(401);
     expect((await login('bob', PASSWORD)).status).toBe(200);
   });
@@ -651,7 +658,7 @@ describe('POST /api/auth/password and the mustChangePassword gate', () => {
     const { user } = await member({ mustChangePassword: true });
     const old = sessionCookie(user);
     const other = sessionCookie(user);
-    const res = await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: 'a brand new passphrase' }, old);
+    const res = await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: 'A-Brand-New-Passphrase-7!' }, old);
     expect(res.status).toBe(200);
     const fresh = cookiePair(cookieValue(res, COOKIE_NAME)!);
     expect((await get('/api/categories', fresh)).status).toBe(200);
@@ -660,9 +667,9 @@ describe('POST /api/auth/password and the mustChangePassword gate', () => {
     const u = await stored(user.id);
     expect(u.mustChangePassword).toBe(false);
     expect(u.sessionVersion).toBe(2);
-    expect(await bcrypt.compare('a brand new passphrase', u.passwordHash)).toBe(true);
+    expect(await checkPassword('A-Brand-New-Passphrase-7!', u.passwordHash)).toBe(true);
     expect((await login('bob', PASSWORD)).status).toBe(401);
-    expect((await login('bob', 'a brand new passphrase')).status).toBe(200);
+    expect((await login('bob', 'A-Brand-New-Passphrase-7!')).status).toBe(200);
   });
 
   it('enforces length, current-password and difference rules, and counts wrong current passwords toward lockout', async () => {
@@ -670,8 +677,8 @@ describe('POST /api/auth/password and the mustChangePassword gate', () => {
     const cookie = sessionCookie(user);
     expect((await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: 'short' }, cookie)).status).toBe(400);
     expect((await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: PASSWORD }, cookie)).status).toBe(400);
-    expect((await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: 'x'.repeat(73) }, cookie)).status).toBe(400);
-    const wrong = await post('/api/auth/password', { currentPassword: 'not it at all', newPassword: 'a brand new passphrase' }, cookie);
+    expect((await post('/api/auth/password', { currentPassword: PASSWORD, newPassword: 'x'.repeat(129) }, cookie)).status).toBe(400);
+    const wrong = await post('/api/auth/password', { currentPassword: 'not it at all', newPassword: 'A-Brand-New-Passphrase-7!' }, cookie);
     expect(wrong.status).toBe(401);
     expect((await stored(user.id)).failedLogins).toBe(1);
     expect((await stored(user.id)).sessionVersion).toBe(1);
@@ -707,7 +714,7 @@ describe('requireAdmin and the users API', () => {
     expect((await get('/api/users')).status).toBe(401);
     const forbidden = await get('/api/users', mem.cookie);
     expect(forbidden).toMatchObject({ status: 403, body: { error: 'Admin only' } });
-    expect((await post('/api/users', { username: 'zed', displayName: 'Zed', role: 'member', temporaryPassword: 'twelve chars long' }, mem.cookie)).status).toBe(403);
+    expect((await post('/api/users', { username: 'zed', displayName: 'Zed', role: 'member', temporaryPassword: 'Tw3lve-Chars-Long-Pw!' }, mem.cookie)).status).toBe(403);
     expect((await patch(`/api/users/${adm.user.id}`, { role: 'member' }, mem.cookie)).status).toBe(403);
     expect((await del(`/api/users/${adm.user.id}`, mem.cookie)).status).toBe(403);
     expect((await post(`/api/users/${adm.user.id}/reset-mfa`, {}, mem.cookie)).status).toBe(403);
@@ -730,9 +737,9 @@ describe('requireAdmin and the users API', () => {
     const secrets = [mem.user.passwordHash, adm.user.passwordHash, 'dev:', hashRecoveryCode('abcd-2345'), 'passwordHash', 'totpSecretEnc', 'totpPendingEnc', 'recoveryCodes', 'sessionVersion', 'failedLogins'];
     const responses = [
       await get('/api/users', adm.cookie),
-      await post('/api/users', { username: 'cat', displayName: 'Cat Lee', role: 'member', temporaryPassword: 'twelve chars long' }, adm.cookie),
+      await post('/api/users', { username: 'cat', displayName: 'Cat Lee', role: 'member', temporaryPassword: 'Tw3lve-Chars-Long-Pw!' }, adm.cookie),
       await patch(`/api/users/${mem.user.id}`, { displayName: 'Robert Jones' }, adm.cookie),
-      await post(`/api/users/${mem.user.id}/reset-password`, { temporaryPassword: 'another long one' }, adm.cookie),
+      await post(`/api/users/${mem.user.id}/reset-password`, { temporaryPassword: 'Another-Long-One-4Me!' }, adm.cookie),
       await post(`/api/users/${mem.user.id}/reset-mfa`, {}, adm.cookie),
       await get('/api/auth/me', adm.cookie),
       await get('/api/users', adm.cookie),
@@ -742,27 +749,27 @@ describe('requireAdmin and the users API', () => {
       for (const s of secrets) expect(text, `${r.status} ${text.slice(0, 80)}`).not.toContain(s);
     }
     const row = responses[0].body.users[0];
-    expect(Object.keys(row).sort()).toEqual(['createdAt', 'disabled', 'displayName', 'id', 'lastLoginAt', 'role', 'totpEnabled', 'username']);
+    expect(Object.keys(row).sort()).toEqual(['createdAt', 'disabled', 'displayName', 'id', 'lastLoginAt', 'otherEnvironments', 'role', 'totpEnabled', 'username']);
   });
 
   it('creates a user with mustChangePassword and no TOTP; usernames are normalized and unique', async () => {
     const adm = await admin();
-    const res = await post('/api/users', { username: 'Frank.Z', displayName: 'frank zappa', role: 'member', temporaryPassword: 'Temp-Pass-12345' }, adm.cookie);
+    const res = await post('/api/users', { username: 'Frank.Z', displayName: 'frank zappa', role: 'member', temporaryPassword: 'Temp-Pass-Xq7#mK2n9Lw' }, adm.cookie);
     expect(res.status).toBe(201);
     expect(res.body).toMatchObject({ username: 'frank.z', displayName: 'frank zappa', role: 'member', totpEnabled: false, disabled: false });
     const u = await stored(res.body.id);
     expect(u).toMatchObject({ mustChangePassword: true, totpEnabled: false, initials: 'FZ', createdBy: adm.user.id, sessionVersion: 1 });
-    expect(await bcrypt.compare('Temp-Pass-12345', u.passwordHash)).toBe(true);
+    expect(await checkPassword('Temp-Pass-Xq7#mK2n9Lw', u.passwordHash)).toBe(true);
     expect((await store.getByUsername('frank.z'))!.id).toBe(res.body.id);
-    const dup = await post('/api/users', { username: 'FRANK.z', displayName: 'Other', role: 'admin', temporaryPassword: 'Temp-Pass-12345' }, adm.cookie);
+    const dup = await post('/api/users', { username: 'FRANK.z', displayName: 'Other', role: 'admin', temporaryPassword: 'Temp-Pass-Xq7#mK2n9Lw' }, adm.cookie);
     expect(dup.status).toBe(409);
     // the new user logs in and is sent to enrollment
-    expect((await login('frank.z', 'Temp-Pass-12345')).body).toEqual({ next: 'change_password' });
+    expect((await login('frank.z', 'Temp-Pass-Xq7#mK2n9Lw')).body).toEqual({ next: 'change_password' });
   });
 
   it('validates the create body', async () => {
     const adm = await admin();
-    const base = { username: 'valid.name', displayName: 'Valid', role: 'member', temporaryPassword: 'twelve chars long' };
+    const base = { username: 'valid.name', displayName: 'Valid', role: 'member', temporaryPassword: 'Tw3lve-Chars-Long-Pw!' };
     for (const bad of [
       { ...base, username: 'ab' }, { ...base, username: 'x'.repeat(33) }, { ...base, username: 'has space' }, { ...base, username: 'UPPER!' },
       { ...base, displayName: '' }, { ...base, role: 'owner' }, { ...base, temporaryPassword: 'short' },
@@ -780,7 +787,7 @@ describe('requireAdmin and the users API', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ displayName: 'Robert Q Jones', role: 'admin' });
     expect((await stored(mem.user.id)).initials).toBe('RJ');
-    expect((await patch('/api/users/nope', { disabled: true }, adm.cookie)).status).toBe(404);
+    expect((await patch('/api/users/nope', { role: 'member' }, adm.cookie)).status).toBe(404);
     expect((await patch(`/api/users/${mem.user.id}`, { passwordHash: 'x' }, adm.cookie)).status).toBe(400);
   });
 
@@ -788,13 +795,13 @@ describe('requireAdmin and the users API', () => {
     const adm = await admin();
     const mem = await member();
     await store.mutate(mem.user.id, () => ({ patch: { lockedUntil: new Date(clock + 1e6).toISOString(), failedLogins: 3 } }));
-    const res = await post(`/api/users/${mem.user.id}/reset-password`, { temporaryPassword: 'fresh temp password' }, adm.cookie);
+    const res = await post(`/api/users/${mem.user.id}/reset-password`, { temporaryPassword: 'Fresh-Temp-Passw0rd-Q!' }, adm.cookie);
     expect(res.status).toBe(200);
     expect(await stored(mem.user.id)).toMatchObject({ mustChangePassword: true, sessionVersion: 2, lockedUntil: null, failedLogins: 0 });
     expect((await get('/api/auth/me', mem.cookie)).status).toBe(401);
-    expect((await login('bob', 'fresh temp password')).body).toEqual({ next: 'mfa' });
+    expect((await login('bob', 'Fresh-Temp-Passw0rd-Q!')).body).toEqual({ next: 'mfa' });
     expect((await post(`/api/users/${mem.user.id}/reset-password`, { temporaryPassword: 'short' }, adm.cookie)).status).toBe(400);
-    expect((await post('/api/users/nope/reset-password', { temporaryPassword: 'fresh temp password' }, adm.cookie)).status).toBe(404);
+    expect((await post('/api/users/nope/reset-password', { temporaryPassword: 'Fresh-Temp-Passw0rd-Q!' }, adm.cookie)).status).toBe(404);
   });
 
   it('reset-mfa clears TOTP and recovery codes, revokes sessions, and the user re-enrolls at next login', async () => {
@@ -808,15 +815,19 @@ describe('requireAdmin and the users API', () => {
     expect((await login('bob', PASSWORD)).body).toEqual({ next: 'enroll' });
   });
 
-  it('deletes a user and frees the username', async () => {
+  it('removing a person ends their access to the environment; the account itself stays', async () => {
     const adm = await admin();
     const mem = await member();
     expect((await del(`/api/users/${mem.user.id}`, adm.cookie)).status).toBe(200);
-    expect(await store.getById(mem.user.id)).toBeUndefined();
-    expect(await store.getByUsername('bob')).toBeUndefined();
-    expect((await get('/api/auth/me', mem.cookie)).status).toBe(401);
+    expect((await stored(mem.user.id)).memberships).toEqual({});
+    expect(await store.getByUsername('bob')).toBeDefined();
+    clock += 31_000; // past the user cache
+    expect(await get('/api/categories', mem.cookie)).toMatchObject({ status: 403, body: { error: 'no_environment' } });
     expect((await del(`/api/users/${mem.user.id}`, adm.cookie)).status).toBe(404);
-    expect((await post('/api/users', { username: 'bob', displayName: 'Bob 2', role: 'member', temporaryPassword: 'twelve chars long' }, adm.cookie)).status).toBe(201);
+    // adding the same username again re-uses the account (no new password, no new account)
+    const again = await post('/api/users', { username: 'bob', displayName: 'Bob 2', role: 'member' }, adm.cookie);
+    expect(again.status).toBe(201);
+    expect(again.body).toMatchObject({ id: mem.user.id, existing: true });
   });
 });
 
@@ -826,34 +837,33 @@ describe('self and last-admin guards', () => {
     await seedUser(store, { username: 'root2', role: 'admin' }); // a second admin, so only the self guard applies
     for (const r of [
       await del(`/api/users/${adm.user.id}`, adm.cookie),
-      await patch(`/api/users/${adm.user.id}`, { disabled: true }, adm.cookie),
       await patch(`/api/users/${adm.user.id}`, { role: 'member' }, adm.cookie),
     ]) {
       expect(r.status).toBe(400);
       expect(r.body.error).toMatch(/own account/);
     }
-    expect(await stored(adm.user.id)).toMatchObject({ role: 'admin', disabled: false });
+    expect(await stored(adm.user.id)).toMatchObject({ memberships: { home: 'admin' }, disabled: false });
     // renaming yourself is fine
     expect((await patch(`/api/users/${adm.user.id}`, { displayName: 'Root Renamed' }, adm.cookie)).status).toBe(200);
   });
 
-  it('adminGuard: self, last active admin, and the cases that are allowed', () => {
-    const mk2 = (id: string, role: 'admin' | 'member', disabled = false) => ({ id, role, disabled } as StoredUser);
+  it('adminGuard: self, last active admin, and the cases that are allowed (per environment)', () => {
+    const mk2 = (id: string, role: 'admin' | 'member', disabled = false, env = 'e1') => ({ id, memberships: { [env]: role }, disabled } as unknown as StoredUser);
     const a = mk2('a', 'admin');
     const b = mk2('b', 'admin');
     const m = mk2('m', 'member');
-    expect(adminGuard('a', a, ['a', 'b'], { remove: true })).toBe('self');
-    expect(adminGuard('a', a, ['a', 'b'], { disable: true })).toBe('self');
-    expect(adminGuard('a', a, ['a', 'b'], { demote: true })).toBe('self');
-    expect(adminGuard('x', a, ['a'], { remove: true })).toBe('last_admin');
-    expect(adminGuard('x', a, ['a'], { demote: true })).toBe('last_admin');
-    expect(adminGuard('x', a, ['a'], { disable: true })).toBe('last_admin');
-    expect(adminGuard('a', b, ['a', 'b'], { remove: true })).toBeNull();
-    expect(adminGuard('a', b, ['a', 'b'], { demote: true })).toBeNull();
-    expect(adminGuard('a', m, ['a'], { remove: true })).toBeNull();
-    expect(adminGuard('a', m, ['a'], { demote: true })).toBeNull();
-    expect(adminGuard('a', mk2('d', 'admin', true), ['a'], { remove: true })).toBeNull(); // disabled admin is not "active"
-    expect(adminGuard('a', b, ['a', 'b'], {})).toBeNull();
+    const other = mk2('o', 'admin', false, 'e2'); // admin of ANOTHER environment does not count
+    const all = [a, b, m, other];
+    expect(adminGuard('a', a, 'e1', all, { remove: true })).toBe('self');
+    expect(adminGuard('a', a, 'e1', all, { demote: true })).toBe('self');
+    expect(adminGuard('x', a, 'e1', [a, m, other], { remove: true })).toBe('last_admin');
+    expect(adminGuard('x', a, 'e1', [a, m, other], { demote: true })).toBe('last_admin');
+    expect(adminGuard('a', b, 'e1', all, { remove: true })).toBeNull();
+    expect(adminGuard('a', b, 'e1', all, { demote: true })).toBeNull();
+    expect(adminGuard('a', m, 'e1', [a, m], { remove: true })).toBeNull();
+    expect(adminGuard('a', m, 'e1', [a, m], { demote: true })).toBeNull();
+    expect(adminGuard('a', mk2('d', 'admin', true), 'e1', [a], { remove: true })).toBeNull(); // disabled admin is not "active"
+    expect(adminGuard('a', b, 'e1', all, {})).toBeNull();
   });
 
   it('the last active admin cannot be removed, disabled or demoted, even under a race (stale cached actor)', async () => {
@@ -864,13 +874,12 @@ describe('self and last-admin guards', () => {
     await store.mutate(actor.user.id, () => ({ patch: { disabled: true } }));
     for (const r of [
       await del(`/api/users/${target.user.id}`, actor.cookie),
-      await patch(`/api/users/${target.user.id}`, { disabled: true }, actor.cookie),
       await patch(`/api/users/${target.user.id}`, { role: 'member' }, actor.cookie),
     ]) {
       expect(r.status).toBe(400);
       expect(r.body.error).toMatch(/at least one active admin/);
     }
-    expect(await stored(target.user.id)).toMatchObject({ role: 'admin', disabled: false });
+    expect(await stored(target.user.id)).toMatchObject({ memberships: { home: 'admin' }, disabled: false });
   });
 
   it('an admin can remove another admin while another active admin remains', async () => {
@@ -890,7 +899,7 @@ describe('audit log', () => {
     const l = await login('bob', PASSWORD);
     const code = freshCode(totpSecret);
     await post('/api/auth/mfa', { code: '123456' }, cookiePair(cookieValue(l, PENDING_COOKIE_NAME)!), app, '203.0.113.8');
-    await post('/api/users', { username: 'gus', displayName: 'Gus', role: 'member', temporaryPassword: 'super secret temp' }, adm.cookie);
+    await post('/api/users', { username: 'gus', displayName: 'Gus', role: 'member', temporaryPassword: 'Sup3r-Secret-Temp-Xy!' }, adm.cookie);
     await login('ghost', 'ghost password');
 
     const text = logs.join('\n');
@@ -898,7 +907,7 @@ describe('audit log', () => {
     expect(events.map((e) => e.event)).toEqual(expect.arrayContaining(['login_failure', 'login_success', 'mfa_failure', 'user_created']));
     const fail = events.find((e) => e.event === 'login_failure' && e.username === 'bob');
     expect(fail).toMatchObject({ severity: 'WARNING', ip: '203.0.113.7', userId: expect.any(String) });
-    for (const secret of ['a very wrong password', PASSWORD, 'super secret temp', 'ghost password', code, '123456', totpSecret]) {
+    for (const secret of ['a very wrong password', PASSWORD, 'Sup3r-Secret-Temp-Xy!', 'ghost password', code, '123456', totpSecret]) {
       expect(text).not.toContain(secret);
     }
     expect(events.find((e) => e.reason === 'unknown_user')).not.toHaveProperty('username');

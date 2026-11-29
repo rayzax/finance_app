@@ -1,9 +1,10 @@
 import { useEffect } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ApiError, setPasswordChangeHandler, setUnauthorizedHandler } from './api';
+import { ApiError, setNoEnvironmentHandler, setPasswordChangeHandler, setUnauthorizedHandler } from './api';
 import { useMe } from './hooks';
 import { ChangePasswordScreen } from './components/ChangePassword';
+import { NoEnvironmentScreen } from './components/NoEnvironment';
 import type { Me } from './types';
 import { TabBar } from './components/TabBar';
 import Login from './screens/Login';
@@ -30,6 +31,7 @@ function Shell() {
   useEffect(() => { if (!loc.hash) window.scrollTo(0, 0); }, [loc.pathname, loc.hash]);
   if (!me.data) return null;
   if (me.data.mustChangePassword) return <ChangePasswordScreen />;
+  if (!me.data.environment) return <NoEnvironmentScreen me={me.data} />;
   return (
     <>
       <Outlet />
@@ -48,7 +50,9 @@ function Routing() {
     setPasswordChangeHandler(() => {
       queryClient.setQueryData<Me>(['me'], (m) => (m ? { ...m, mustChangePassword: true } : m));
     });
-    return () => { setUnauthorizedHandler(null); setPasswordChangeHandler(null); };
+    // Removed from the environment mid-session: re-read /me so the app falls back to the next one (or the "no environment" screen).
+    setNoEnvironmentHandler(() => { void queryClient.invalidateQueries({ queryKey: ['me'] }); });
+    return () => { setUnauthorizedHandler(null); setPasswordChangeHandler(null); setNoEnvironmentHandler(null); };
   }, [nav]);
   return (
     <Routes>

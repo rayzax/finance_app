@@ -4,12 +4,14 @@ import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { audit } from '../lib/audit';
 import {
-  clearPendingCookie, clearSessionCookie, checkPassword, COOKIE_NAME, hashPassword, MAX_PASSWORD_BYTES,
-  PENDING_COOKIE_NAME, passwordTooLong, requireCsrfHeader, sessionValid, setPendingCookie, setSessionCookie,
+  clearPendingCookie, clearSessionCookie, checkPassword, COOKIE_NAME, hashPassword,
+  PENDING_COOKIE_NAME, requireCsrfHeader, sessionValid, setPendingCookie, setSessionCookie,
   verifyPendingToken, verifySessionToken, type AuthMiddleware, type PendingStage,
 } from '../lib/auth';
 import { getConfig } from '../lib/config';
 import { decryptToken, encryptToken } from '../lib/crypto';
+import { HOME_ENV_ID, HOME_ENV_NAME, type EnvironmentStore } from '../lib/environments';
+import { checkPasswordPolicy, policyErrorBody } from '../lib/passwordPolicy';
 import { FailureLimiter } from '../lib/rateLimit';
 import {
   findRecoveryCode, generateRecoveryCodes, generateTotpSecret, hashRecoveryCode, otpauthUrl, qrSvg, RECOVERY_RE,
@@ -28,6 +30,7 @@ export const MFA_WINDOW_MS = 5 * 60 * 1000;
 
 export interface AuthRouterDeps {
   store: UserStore;
+  envStore: EnvironmentStore;
   mw: AuthMiddleware;
   now: () => number;
   bcryptCost?: number;
@@ -36,13 +39,13 @@ export interface AuthRouterDeps {
 const loginSchema = z.object({ username: z.string().min(1).max(64), password: z.string().min(1).max(1024) }).strict();
 const codeSchema = z.object({ code: z.string().min(1).max(32) }).strict();
 const setupSchema = z.object({ code: z.string().min(1).max(32).optional() }).strict();
-const passwordSchema = z.object({ currentPassword: z.string().min(1).max(1024), newPassword: z.string().min(12).max(1024) }).strict();
+const passwordSchema = z.object({ currentPassword: z.string().min(1).max(1024), newPassword: z.string().min(1).max(1024) }).strict();
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32);
 const isLocked = (u: StoredUser, now: number) => Boolean(u.lockedUntil) && Date.parse(u.lockedUntil!) > now;
 
 export function authRouter(deps: AuthRouterDeps): Router {
-  const { store, mw, now } = deps;
+  const { store, envStore, mw, now } = deps;
   const r = Router();
   const mfaLimiter = new FailureLimiter(MFA_ATTEMPTS, MFA_WINDOW_MS, now);
   const ip = (req: Request) => req.ip ?? null;
@@ -153,8 +156,10 @@ export function authRouter(deps: AuthRouterDeps): Router {
     if (!user) {
       // First ever login: promote the legacy single password to the first admin account (cost-12 rehash).
       try {
+        // Fresh install: the first environment ("Home") and its platform-owner admin.
+        await envStore.create(HOME_ENV_NAME, null, new Date(t), HOME_ENV_ID);
         user = await store.create(newUserDoc({
-          username, displayName: cfg.bootstrapAdminName, role: 'admin',
+          username, displayName: cfg.bootstrapAdminName, memberships: { [HOME_ENV_ID]: 'admin' }, platformOwner: true,
           passwordHash: await hashPassword(body.password, deps.bcryptCost), mustChangePassword: false, createdBy: null, now: new Date(t),
         }));
         audit('bootstrap_admin_created', { userId: user.id, username: user.username, ip: ip(req) });
@@ -162,6 +167,16 @@ export function authRouter(deps: AuthRouterDeps): Router {
         if (!(e instanceof UsernameTakenError)) throw e;
         user = await store.getByUsername(username); // lost a race with a concurrent first login
         if (!user || user.disabled || !(await checkPassword(body.password, user.passwordHash))) return fail('bootstrap_race');
+      }
+    }
+
+    // Accounts created before the password policy: a correct password that fails it must be replaced before data.
+    if (!user.mustChangePassword && !checkPasswordPolicy(body.password, { username: user.username, displayName: user.displayName }).ok) {
+      const upgraded = await store.mutate(user.id, () => ({ patch: { mustChangePassword: true } }));
+      mw.invalidate(user.id);
+      if (upgraded.ok && upgraded.user) {
+        user = upgraded.user;
+        audit('password_policy_upgrade_required', { userId: user.id, username: user.username, ip: ip(req) });
       }
     }
 
@@ -307,8 +322,24 @@ export function authRouter(deps: AuthRouterDeps): Router {
   });
 
   // ---- session-bound routes --------------------------------------------------------------------------------
-  r.get('/me', mw.requireSession, (req, res) => {
-    res.json({ authenticated: true, user: req.user, mustChangePassword: Boolean(res.locals.mustChangePassword) });
+  /** The `me` payload: the user, the active environment and every environment they can switch to. */
+  async function mePayload(req: Request, u: StoredUser, mustChange: boolean) {
+    const envs = [];
+    for (const [id, role] of Object.entries(u.memberships)) {
+      const e = await envStore.get(id);
+      if (e) envs.push({ id, name: e.name, role });
+    }
+    envs.sort((a, b) => a.name.localeCompare(b.name));
+    const active = envs.find((e) => e.id === req.envId) ?? null;
+    return {
+      authenticated: true as const, user: toAuthUser(u, active?.id ?? null), mustChangePassword: mustChange,
+      environment: active, environments: envs,
+    };
+  }
+
+  r.get('/me', mw.requireSession, async (req, res) => {
+    const u = (await mw.getUser(req.user!.id))!;
+    res.json(await mePayload(req, u, Boolean(res.locals.mustChangePassword)));
   });
 
   r.post('/password', async (req, res) => {
@@ -330,12 +361,11 @@ export function authRouter(deps: AuthRouterDeps): Router {
       res.status(401).json({ error: 'Current password is incorrect' });
       return;
     }
-    if (passwordTooLong(body.newPassword)) {
-      res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_BYTES} bytes` });
-      return;
-    }
-    if (body.newPassword === body.currentPassword) {
-      res.status(400).json({ error: 'Choose a different password' });
+    const verdict = checkPasswordPolicy(body.newPassword, {
+      username: user.username, displayName: user.displayName, currentPassword: body.currentPassword,
+    });
+    if (!verdict.ok) {
+      res.status(400).json(policyErrorBody(verdict));
       return;
     }
     const passwordHash = await hashPassword(body.newPassword, deps.bcryptCost);
@@ -353,7 +383,7 @@ export function authRouter(deps: AuthRouterDeps): Router {
       res.json({ ok: true, next: 'enroll' });
       return;
     }
-    setSessionCookie(res, out.user); // re-issue ours; every other session is now revoked
+    setSessionCookie(res, out.user, verifySessionToken(req.cookies?.[COOKIE_NAME])?.envId); // re-issue ours; every other session is now revoked
     res.json({ ok: true });
   });
 
@@ -364,7 +394,7 @@ export function authRouter(deps: AuthRouterDeps): Router {
     mw.invalidate(req.user!.id);
     if (!out.ok || !out.user) return void res.status(409).json({ error: 'Account changed. Sign in again.' });
     audit('user_updated', { userId: out.user.id, username: out.user.username, actorId: out.user.id, ip: ip(req), changes: ['displayName'] });
-    res.json({ authenticated: true, user: toAuthUser(out.user), mustChangePassword: out.user.mustChangePassword });
+    res.json(await mePayload(req, out.user, out.user.mustChangePassword));
   });
 
   r.post('/recovery-codes', mw.requireSession, mw.requirePasswordCurrent, async (req, res) => {

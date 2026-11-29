@@ -21,23 +21,8 @@ export function downloadText(filename: string, text: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// no 0/O/1/l/I look-alikes; 54 symbols
-const PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-
-/** 16 characters from crypto.getRandomValues, with rejection sampling so every symbol is equally likely. */
-export function generateTempPassword(length = 16): string {
-  const n = PW_ALPHABET.length;
-  const limit = 256 - (256 % n);
-  let out = '';
-  while (out.length < length) {
-    const buf = new Uint8Array(length * 2);
-    crypto.getRandomValues(buf);
-    for (const b of buf) {
-      if (b < limit && out.length < length) out += PW_ALPHABET[b % n];
-    }
-  }
-  return out;
-}
+/** Compliant 20-character temporary password (see passwordPolicy.ts): every character class guaranteed, CSPRNG. */
+export { generateTempPassword } from '../passwordPolicy';
 
 export function CopyButton({ text, label = 'Copy', className = 'btn-ghost' }: { text: string; label?: string; className?: string }) {
   const [state, setState] = useState<'idle' | 'done' | 'fail'>('idle');

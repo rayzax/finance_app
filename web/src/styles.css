@@ -177,3 +177,10 @@ select.field{padding-right:36px;background-image:none}
   color:var(--gold);font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center}
 .pair{display:flex;gap:10px}
 .pair>*{flex:1}
+
+/* password checklist */
+.checklist{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px}
+.checklist li{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);min-height:20px}
+.checklist .ck{width:18px;height:18px;border-radius:9px;border:1.5px solid rgba(201,168,106,.4);flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#0C1411}
+.checklist li[data-ok="true"]{color:var(--ivory)}
+.checklist li[data-ok="true"] .ck{background:var(--gold);border-color:var(--gold)}

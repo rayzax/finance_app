@@ -20,14 +20,16 @@ export default function Home() {
   const sync = useSyncAll();
   const plaid = usePlaid();
   const goals = useGoals().data;
-  const user = useMe().data?.user;
+  const meData = useMe().data;
+  const user = meData?.user;
+  const multiEnv = (meData?.environments.length ?? 0) > 1;
   const firstName = user?.displayName.trim().split(/\s+/)[0] ?? '';
   const s = q.data;
 
   const header = (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-        <span style={{ fontSize: 13, color: 'var(--muted)' }}>{todayLong()}</span>
+        <span style={{ fontSize: 13, color: 'var(--muted)' }}>{todayLong()}{multiEnv && meData?.environment ? ` · ${meData.environment.name}` : ''}</span>
         <h1 className="serif" style={{ fontSize: 27, fontWeight: 600 }}>{greeting()}{firstName ? `, ${firstName}` : ''}</h1>
       </div>
       <button className="avatar-btn" aria-label="Profile and settings" onClick={() => setSettings(true)}>{user?.initials ?? ''}</button>

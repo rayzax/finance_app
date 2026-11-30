@@ -1,9 +1,10 @@
 import type { Transaction as PlaidTx, RemovedTransaction, AccountBase } from 'plaid';
-import { db, AccountDoc, ItemDoc, TransactionDoc } from './db';
+import { db, AccountDoc, ItemDoc, TransactionDoc, TransactionCounterparty } from './db';
+import { loadCategories } from './categoryLoader';
 import { EnvRepo, findItemAnyEnv, listAllItems } from './envRepo';
 import { decryptToken } from './crypto';
 import { modeOrSandbox, plaid, plaidErrorCode, logPlaidError, PlaidNotConfiguredError, type PlaidMode } from './plaid';
-import { accountGroup, kindOf, mapCategory, normalizeMerchant, GROUP_ORDER, LIABILITY_GROUPS, Group } from './categories';
+import { accountGroup, BUILTIN_SET, CategorySet, mapCategory, normalizeMerchant, GROUP_ORDER, LIABILITY_GROUPS, Group } from './categories';
 import { monthOf, todayStr } from './dates';
 
 const MUTATION_ERROR = 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION';
@@ -57,7 +58,7 @@ export async function collectChanges(
 }
 
 export type WriteOp =
-  | { type: 'set'; ref: FirebaseFirestore.DocumentReference; data: object }
+  | { type: 'set'; ref: FirebaseFirestore.DocumentReference; data: object; merge?: boolean }
   | { type: 'delete'; ref: FirebaseFirestore.DocumentReference };
 
 export function chunk<T>(arr: T[], size: number): T[][] {
@@ -70,17 +71,58 @@ export async function commitOps(ops: WriteOp[], size = BATCH_LIMIT): Promise<voi
   for (const part of chunk(ops, size)) {
     const batch = db().batch();
     for (const op of part) {
-      if (op.type === 'set') batch.set(op.ref, op.data);
+      if (op.type === 'set') (op.merge ? batch.set(op.ref, op.data, { merge: true }) : batch.set(op.ref, op.data));
       else batch.delete(op.ref);
     }
     await batch.commit();
   }
 }
 
+const str = (v: unknown, max = 300): string | undefined => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined);
+/** Only http(s) URLs are kept, so a stored value can never be a `javascript:` link. */
+const url = (v: unknown): string | undefined => {
+  const s = str(v, 500);
+  if (!s) return undefined;
+  try { return ['http:', 'https:'].includes(new URL(/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`).protocol) ? s : undefined; } catch { return undefined; }
+};
+const compact = <T extends object>(o: T): T | undefined => {
+  const e = Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+  return Object.keys(e).length ? (e as T) : undefined;
+};
+
+/** Pure: the optional Plaid details we keep. An explicit allow-list: payment_meta and coordinates are never copied. */
+export function transactionDetails(tx: PlaidTx): Partial<TransactionDoc> {
+  const t = tx as PlaidTx & Record<string, any>;
+  const loc = t.location ?? {};
+  const counterparties = (Array.isArray(t.counterparties) ? t.counterparties : []).slice(0, 5).map((c: any) => compact({
+    name: str(c?.name, 120) ?? '', type: str(c?.type, 40), website: url(c?.website), logoUrl: url(c?.logo_url), confidenceLevel: str(c?.confidence_level, 40),
+  })).filter((c: any) => c && c.name) as TransactionCounterparty[];
+  const out: Partial<TransactionDoc> = {
+    originalDescription: str(t.original_description),
+    authorizedDate: str(t.authorized_date, 10),
+    authorizedDatetime: str(t.authorized_datetime, 40),
+    datetime: str(t.datetime, 40),
+    paymentChannel: str(t.payment_channel, 40),
+    location: compact({
+      address: str(loc.address), city: str(loc.city, 100), region: str(loc.region, 100), postalCode: str(loc.postal_code, 20),
+      country: str(loc.country, 10), storeNumber: str(loc.store_number, 40),
+    }),
+    website: url(t.website),
+    merchantEntityId: str(t.merchant_entity_id, 100),
+    pfcConfidence: str(t.personal_finance_category?.confidence_level, 40),
+    counterparties: counterparties.length ? counterparties : undefined,
+    checkNumber: str(t.check_number, 40),
+    transactionCode: str(t.transaction_code, 40),
+    pendingTransactionId: str(t.pending_transaction_id, 100),
+    isoCurrencyCode: str(t.iso_currency_code, 10),
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined));
+}
+
 /** Pure: build the Firestore doc for a Plaid transaction, keeping a hand-set category. */
 export function buildTransactionDoc(
   tx: PlaidTx,
-  ctx: { envId: string; itemId: string; existingUserCategory?: string | null; merchantRule?: string | null; now?: string },
+  ctx: { envId: string; itemId: string; existingUserCategory?: string | null; merchantRule?: string | null; now?: string; cats?: CategorySet },
 ): TransactionDoc {
   const pfc = tx.personal_finance_category;
   const mapped = mapCategory(pfc?.primary, pfc?.detailed);
@@ -99,10 +141,11 @@ export function buildTransactionDoc(
     pfcDetailed: pfc?.detailed ?? null,
     category,
     userCategory,
-    kind: kindOf(category),
+    kind: (ctx.cats ?? BUILTIN_SET).kind(category),
     pending: tx.pending,
     logoUrl: tx.logo_url ?? tx.personal_finance_category_icon_url ?? null,
     updatedAt: ctx.now ?? new Date().toISOString(),
+    ...transactionDetails(tx),
   };
 }
 
@@ -178,7 +221,7 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
         access_token: accessToken,
         cursor,
         count: 500,
-        options: { include_personal_finance_category: true },
+        options: { include_personal_finance_category: true, include_original_description: true },
       })).data as unknown as SyncPage,
       item.cursor,
     );
@@ -241,13 +284,15 @@ async function upsertAccounts(repo: EnvRepo, itemId: string, institutionName: st
   return list.map((a) => a.account_id);
 }
 
-async function loadMerchantRules(repo: EnvRepo): Promise<Map<string, string>> {
-  return new Map((await repo.merchantRules.list()).map((d) => [d.id, String(d.category)]));
+async function loadMerchantRules(repo: EnvRepo, cats: CategorySet): Promise<Map<string, string>> {
+  return new Map((await repo.merchantRules.list()).filter((d) => cats.isKey(d.category)).map((d) => [d.id, String(d.category)]));
 }
 
 async function applyChanges(repo: EnvRepo, itemId: string, c: Changes): Promise<void> {
   const upserts = [...c.added, ...c.modified];
-  const rules = upserts.length ? await loadMerchantRules(repo) : new Map<string, string>();
+  const cats = upserts.length ? await loadCategories(repo) : BUILTIN_SET;
+  // A rule whose category is not valid in this environment (stale or foreign) is ignored.
+  const rules = upserts.length ? await loadMerchantRules(repo, cats) : new Map<string, string>();
   const ops: WriteOp[] = [];
 
   for (const part of chunk(upserts, BATCH_LIMIT)) {
@@ -259,7 +304,7 @@ async function applyChanges(repo: EnvRepo, itemId: string, c: Changes): Promise<
       ops.push({
         type: 'set',
         ref: repo.transactions.ref(tx.transaction_id),
-        data: buildTransactionDoc(tx, { envId: repo.envId, itemId, existingUserCategory: prev?.userCategory, merchantRule: rule }),
+        data: buildTransactionDoc(tx, { envId: repo.envId, itemId, existingUserCategory: prev?.userCategory, merchantRule: rule, cats }),
       });
     }
   }

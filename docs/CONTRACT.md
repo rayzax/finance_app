@@ -30,7 +30,7 @@ type ItemStatus = 'ok'|'login_required'|'error';
 see "Accounts and MFA" below for /api/auth/* and /api/users
 POST /api/sync → {ok:true, skipped?:true, lastSyncAt:string|null}
 POST /api/items/:id/sync → {ok:true, status:ItemStatus, lastSyncAt:string|null} | 404   // not debounced; web calls it after Plaid Link update-mode (reconnect) success
-GET  /api/categories (session) → [{key, label}]   // all category keys incl. income/transfer/other
+GET  /api/categories (session) → [{key, label}]   // built-ins (incl. income/transfer/other), then the environment's custom ones as {key, label, kind:'spend'|'income', custom:true}; see "Custom categories"
 
 GET /api/summary → { netWorth, assets, liabilities, delta, deltaLabel /* "past month" | "past 3 months" | "past year" | "all time" */,
   series:[{date, value}], groups:[{group:Group, label, total /* positive number; liabilities are flagged by group */, count, subtitle}],
@@ -48,6 +48,7 @@ GET /api/transactions?kind=spend|income|transfer&q=&before=<cursor>&limit=50 →
 Tx = { id, date, name, merchantName, amount /* Plaid sign: + = out */, category, categoryLabel,
        kind, pending, logoUrl, accountId, accountName, userCategory:boolean }
 
+GET  /api/transactions/:id → TxDetail | 404 (other environment's id too)   // see "Transaction details"
 PATCH /api/transactions/:id {category, applyToMerchant?} → Tx
 GET  /api/budgets?month=YYYY-MM → per prompt (top-level `spent` sums only categories that have a limit, so `limit`/`spent`/`left` are comparable; `pct` is an integer 0–100, can exceed 100; web derives its own ratio from spent/limit); categories cover every spend category that has a limit or any spending
 PUT  /api/budgets {limits} → {ok:true}
@@ -111,7 +112,7 @@ Guards (400 `{error}`; checked inside the write transaction): an admin cannot re
 
 ## Environments (multi-household tenancy)
 
-Collections: `environments/{envId}` `{name, createdAt, createdBy, migration?}`. Membership lives on the user (`memberships`). Every finance collection (items, accounts, transactions, merchantRules, snapshots, recurring, settings, recurringCosts, goals) carries `envId`.
+Collections: `environments/{envId}` `{name, createdAt, createdBy, migration?}`. Membership lives on the user (`memberships`). Every finance collection (items, accounts, transactions, merchantRules, snapshots, recurring, settings, recurringCosts, goals, categories) carries `envId`.
 - **Isolation is structural**: route and sync code only reaches finance data through `EnvRepo` (`server/src/lib/envRepo.ts`): every query is `where envId == <session env>`, every write stamps `envId` and refuses to overwrite another environment's document, every by-id read verifies `envId` (404 otherwise). Collections keyed by something not globally unique use ids `<envId>__<key>`: `snapshots/<env>__<date>`, `merchantRules/<env>__<merchant>`, `settings/<env>__budgets`. A test forbids routes from importing the raw collections.
 - Plaid: link tokens use `client_user_id = env-<envId>`; an exchange stamps the item with the session's env. Webhooks and the scheduled sync have no session: they find the stored item, take its `envId`, and every write inherits it. `POST /api/sync` syncs only the active environment (debounced per environment); `/api/internal/sync` syncs all.
 - Data routes answer `403 {error:"no_environment"}` when the session has no active environment (zero memberships). The platform owner is **not** a member of other households and gets no access to their data.
@@ -203,3 +204,28 @@ POST   /api/goals/:id/contribute {amount /* non-zero; negative = withdrawal */, 
 - `POST /api/plaid/link-token` and `/exchange` answer `503 {error:"bank_linking_unavailable"}` when the mode has no credentials. Link tokens carry `redirect_uri = ${PUBLIC_URL}/oauth-return` (retried without it when Plaid answers `INVALID_FIELD` because the URI is not registered in the dashboard).
 - Webhooks: the verifier returns the Plaid environment whose key verified the JWT; the route rejects (401) when it differs from the stored item's mode.
 - Web: `/oauth-return` (inside the authenticated shell) resumes Link with `receivedRedirectUri` from the link token saved in sessionStorage/localStorage.
+
+
+## Custom categories (per environment)
+
+- Collection `categories/{key}` (env-scoped through `EnvRepo.categories`, doc id = key): `{envId, key, label, kind:'spend'|'income', createdAt, createdBy /* user id */}`. Keys are `c_<random>` (built-in keys never start with `c_`, so they cannot collide). Labels: trimmed, 1-32 chars, no control characters, unique per environment case-insensitively and against built-in labels. At most 50 per environment. Any member of the environment (not just admins) can create, rename and delete. Audit events `category_created`, `category_renamed`, `category_deleted` (fields: userId, username, ip, envId, changes).
+- Resolver: `CategorySet` (`server/src/lib/categories.ts`), built by `loadCategories(repo)` once per request (`categoriesFor(req)` in `routes/util.ts`) and used for every label, kind, and key validation (recategorize, merchant rules, budget limits, recurring costs, budgets, CSV, search) and by sync (`buildTransactionDoc` takes `cats`). The global `isCategoryKey` / `categoryLabel` / `kindOf` / `SPEND_CATEGORIES` remain only as built-in helpers. A key that is not a built-in or of this environment is invalid (`400 {error:"Invalid request"}`); keys of other environments are indistinguishable from unknown. Plaid's automatic mapping (`mapCategory`) stays built-in; a merchant rule whose category is not valid in the environment is ignored during sync.
+- Budget limits and recurring costs accept spending categories only (built-in or custom spend); income/transfer keys are 400.
+```ts
+GET    /api/categories → [{key,label} /* built-in */ | {key,label,kind,custom:true}]
+POST   /api/categories {label, kind:'spend'|'income'} → 201 {key,label,kind,custom:true} | 400 | 409 {error,code:'duplicate'|'cap'}
+PATCH  /api/categories/:key {label?, kind?} → {key,label,kind,custom:true}   // 404 unknown/other env, 400 built-in, 409 duplicate; 409 code 'kind_in_use' when the kind changes while any transaction uses it (spend -> income also while a budget limit or recurring cost uses it)
+DELETE /api/categories/:key?reassignTo=<key> → {ok:true, moved:<transactions moved>}
+GET    /api/categories/:key/usage → {transactions, rules, budget:boolean, recurring}   // what a delete would move
+```
+- Delete moves every transaction (`category`, `kind`, and `userCategory` when it was the key), merchant rule, budget limit and recurring cost using the category to `reassignTo`, in batches of <= 500 writes, then removes the category (so a failed delete can be repeated). The default target is `other` (`income` for an income category). The target must exist in the environment, differ from the key, and have the same kind (spending moves to spending, income to income): 400 otherwise. A moved budget limit is added to the target's existing limit.
+- Creates, renames and deletes in one environment are serialized per server process so concurrent requests cannot both pass the duplicate and cap checks; across Cloud Run instances this is best effort.
+- Queries added: `transactions where envId == X and category == Y` (equality only, served by the automatic single-field indexes; no composite index needed).
+
+
+## Transaction details
+
+- Sync stores these optional fields on `transactions/{id}` when Plaid sends them (allow-list in `transactionDetails`, `server/src/lib/sync.ts`): `originalDescription, authorizedDate, authorizedDatetime, datetime, paymentChannel, location{address,city,region,postalCode,country,storeNumber}, website, merchantEntityId, pfcConfidence, counterparties[{name,type,website,logoUrl,confidenceLevel}] (max 5), checkNumber, transactionCode, pendingTransactionId, isoCurrencyCode`. Never stored: `payment_meta` (reference, payee, PPD id, ...), latitude/longitude, account owner. Website values are kept only when they are http(s) URLs. Existing documents get the fields the next time Plaid reports them as added or modified.
+- Backfill: `admin backfill-tx-details [--env <id|name>]` (CLI, needs the Plaid keys in its environment) clears each item's sync cursor and syncs, so Plaid re-sends the whole history (as far back as the item allows, up to 730 days) through the normal upsert: hand-set categories (`userCategory`) are kept, merchant rules still apply. It is idempotent and safe to repeat; a failed run leaves the cursor empty, which only means the next scheduled sync is a full one. It writes an `adminAudit` record. Without running it, only new or updated transactions carry the details.
+- `GET /api/transactions/:id` → the `Tx` fields plus `accountMask, categorizedBy:'plaid'|'rule'|'user', plaidCategory:{primary,detailed,path /* "Transportation › Gas" */,confidence /* "High confidence" */}|null, originalDescription, authorizedDate, authorizedDatetime, datetime, paymentChannel, location, website, merchantEntityId, counterparties[], checkNumber, transactionCode, pendingTransactionId, isoCurrencyCode` (absent values are `null`, counterparties `[]`). `categorizedBy` is `user` when `userCategory` is set, `rule` when a merchant rule for the merchant currently holds the same category, else `plaid`. Labels come from `server/src/lib/pfcLabels.ts` (documented Plaid taxonomy, falling back to the title-cased code).
+- Web: the transaction sheet shows these under "Details" (hidden when empty). Website links open with `rel="noopener noreferrer"`; counterparty logos render only from `plaid-merchant-logos.plaid.com`, which the CSP `img-src` already allows, so no CSP change is needed.

@@ -13,6 +13,7 @@ import { EnvNameSheet } from './EnvNameSheet';
 import { PlatformEnvsSheet } from './PlatformEnvsSheet';
 import { RecoveryCodesSheet } from './RecoveryCodesSheet';
 import { NameSheet } from './NameSheet';
+import { CategoriesSheet } from './CategoriesSheet';
 
 export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | null; onClose: () => void }) {
   const nav = useNavigate();
@@ -21,7 +22,7 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
-  const [panel, setPanel] = useState<'password' | 'codes' | 'people' | 'name' | 'env' | 'platform' | 'envname' | null>(null);
+  const [panel, setPanel] = useState<'password' | 'codes' | 'people' | 'name' | 'env' | 'platform' | 'envname' | 'categories' | null>(null);
   const meData = useMe().data;
   const me = meData?.user;
   const envName = meData?.environment?.name;
@@ -57,6 +58,7 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
   if (panel === 'codes') return <RecoveryCodesSheet onClose={onClose} />;
   if (panel === 'people' && me) return <PeopleSheet meId={me.id} onClose={onClose} />;
   if (panel === 'envname' && meData?.environment) return <EnvNameSheet envId={meData.environment.id} current={meData.environment.name} onClose={onClose} />;
+  if (panel === 'categories') return <CategoriesSheet onClose={onClose} />;
   if (panel === 'env') return <EnvSwitchSheet onClose={onClose} />;
   if (panel === 'platform') return <PlatformEnvsSheet onClose={onClose} />;
 
@@ -84,6 +86,9 @@ export function SettingsSheet({ lastSyncAt, onClose }: { lastSyncAt: string | nu
             <span className="row-mid"><span className="row-title">Environment</span><span className="row-sub">{envName ?? 'Choose one'} · Switch household</span></span>
           </button>
         )}
+        <button className="row" style={rowBtn} onClick={() => setPanel('categories')}>
+          <span className="row-mid"><span className="row-title">Categories</span><span className="row-sub">Add your own for budgets and transactions</span></span>
+        </button>
         <button className="row" style={rowBtn} onClick={() => setPanel('name')}>
           <span className="row-mid"><span className="row-title">Your name</span><span className="row-sub">{me?.displayName ?? ''}</span></span>
         </button>

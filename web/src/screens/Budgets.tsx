@@ -5,6 +5,7 @@ import { Ico } from '../icons';
 import type { Cashflow } from '../types';
 import { ErrorBanner, Loading, Skeleton } from '../components/bits';
 import { BudgetEditSheet } from '../components/BudgetEditSheet';
+import { CategoriesSheet } from '../components/CategoriesSheet';
 import { ForecastSheet } from '../components/ForecastSheet';
 import { MonthPicker } from '../components/MonthPicker';
 import { RecurringCard } from '../components/RecurringCard';
@@ -32,6 +33,7 @@ export default function Budgets() {
   const [month, setMonth] = useState(currentMonth);
   const [picker, setPicker] = useState(false);
   const [edit, setEdit] = useState(false);
+  const [manage, setManage] = useState(false);
   const [forecast, setForecast] = useState(false);
   const b = useBudgets(month);
   const cf = useCashflow();
@@ -74,7 +76,10 @@ export default function Budgets() {
             <section aria-label="Categories" className="card" style={{ padding: '6px 16px 10px' }}>
               <div className="card-head" style={{ height: 42 }}>
                 <h2>Categories</h2>
-                <button className="textlink" onClick={() => setEdit(true)}>Edit</button>
+                <span style={{ display: 'flex' }}>
+                  <button className="textlink" onClick={() => setManage(true)}>Categories</button>
+                  <button className="textlink" onClick={() => setEdit(true)}>Edit</button>
+                </span>
               </div>
               {d.categories.length === 0 && <p className="muted" style={{ fontSize: 14, padding: '8px 0 12px' }}>No spending or limits yet this month.</p>}
               {d.categories.map((c) => {
@@ -115,6 +120,7 @@ export default function Budgets() {
       </main>
       {picker && <MonthPicker value={month} onPick={setMonth} onClose={() => setPicker(false)} />}
       {edit && d && <BudgetEditSheet budgets={d} onClose={() => setEdit(false)} />}
+      {manage && <CategoriesSheet onClose={() => setManage(false)} />}
       {forecast && cf.data && <ForecastSheet cf={cf.data} onClose={() => setForecast(false)} />}
     </>
   );

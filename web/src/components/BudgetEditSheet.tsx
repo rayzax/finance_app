@@ -2,11 +2,10 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api, errMsg } from '../api';
 import { useCategories } from '../hooks';
-import type { Budgets } from '../types';
+import { isSpendCat, type Budgets } from '../types';
 import { Sheet } from './Sheet';
 import { ErrorBanner } from './bits';
-
-const SKIP = new Set(['income', 'transfer']);
+import { CategoriesSheet } from './CategoriesSheet';
 
 export function BudgetEditSheet({ budgets, onClose }: { budgets: Budgets; onClose: () => void }) {
   const qc = useQueryClient();
@@ -16,10 +15,11 @@ export function BudgetEditSheet({ budgets, onClose }: { budgets: Budgets; onClos
     Object.fromEntries(budgets.categories.filter((c) => c.limit && c.limit > 0).map((c) => [c.key, String(c.limit)])),
   );
   const [bad, setBad] = useState<string | null>(null);
+  const [manage, setManage] = useState(false);
 
   // every spend category, plus any category the budget response already knows
   const list = new Map<string, string>();
-  cats.data?.filter((c) => !SKIP.has(c.key)).forEach((c) => list.set(c.key, c.label));
+  cats.data?.filter(isSpendCat).forEach((c) => list.set(c.key, c.label));
   budgets.categories.forEach((c) => { if (!list.has(c.key)) list.set(c.key, c.label); });
 
   const save = useMutation({
@@ -42,6 +42,8 @@ export function BudgetEditSheet({ budgets, onClose }: { budgets: Budgets; onClos
     setBad(null);
     save.mutate(limits);
   };
+
+  if (manage) return <CategoriesSheet onClose={onClose} />;
 
   return (
     <Sheet title="Monthly limits" onClose={onClose}>
@@ -70,6 +72,7 @@ export function BudgetEditSheet({ budgets, onClose }: { budgets: Budgets; onClos
       {bad && <ErrorBanner message={`Enter a valid amount for ${bad}.`} />}
       {save.isError && <ErrorBanner message={errMsg(save.error)} />}
       <button className="btn-gold" disabled={save.isPending} onClick={submit}>{save.isPending ? 'Saving…' : 'Save limits'}</button>
+      <button className="link-btn" onClick={() => setManage(true)}>Add or edit categories</button>
     </Sheet>
   );
 }

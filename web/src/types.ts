@@ -58,6 +58,19 @@ export interface Tx {
   accountName: string;
   userCategory: boolean;
 }
+export interface TxDetail extends Tx {
+  accountMask: string | null;
+  categorizedBy: 'plaid' | 'rule' | 'user';
+  plaidCategory: { primary: string | null; detailed: string | null; path: string | null; confidence: string | null } | null;
+  originalDescription: string | null;
+  authorizedDate: string | null;
+  paymentChannel: string | null;
+  location: { address?: string; city?: string; region?: string; postalCode?: string; country?: string; storeNumber?: string } | null;
+  website: string | null;
+  counterparties: { name: string; type?: string; website?: string; logoUrl?: string; confidenceLevel?: string }[];
+  checkNumber: string | null;
+  transactionCode: string | null;
+}
 export interface TxPage {
   days: { date: string; label: string; items: Tx[] }[];
   nextCursor: string | null;
@@ -96,7 +109,16 @@ export interface Cashflow {
 export interface Category {
   key: string;
   label: string;
+  /** Present on custom categories only. Built-ins: income and transfer by key, everything else spending. */
+  kind?: 'spend' | 'income';
+  custom?: boolean;
 }
+
+export const catKind = (c: Pick<Category, 'key' | 'kind'>): 'spend' | 'income' | 'transfer' =>
+  c.kind ?? (c.key === 'income' ? 'income' : c.key === 'transfer' ? 'transfer' : 'spend');
+export const isSpendCat = (c: Pick<Category, 'key' | 'kind'>) => catKind(c) === 'spend';
+
+export interface CategoryUsage { transactions: number; rules: number; budget: boolean; recurring: number }
 
 export type RecurringStatus = 'paid' | 'due_soon' | 'upcoming' | 'overdue';
 export interface RecurringItem {

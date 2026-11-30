@@ -22,7 +22,7 @@ export function setFirestoreForTests(f: unknown): void {
 
 /** Every collection that holds one household's data. Each document carries an `envId`. */
 export const FINANCE_COLLECTIONS = [
-  'items', 'accounts', 'transactions', 'merchantRules', 'snapshots', 'recurring', 'settings', 'recurringCosts', 'goals',
+  'items', 'accounts', 'transactions', 'merchantRules', 'snapshots', 'recurring', 'settings', 'recurringCosts', 'goals', 'categories',
 ] as const;
 export type FinanceCollection = (typeof FINANCE_COLLECTIONS)[number];
 
@@ -41,6 +41,7 @@ export const rawCol = {
   settings: () => db().collection('settings'),
   recurringCosts: () => db().collection('recurringCosts'),
   goals: () => db().collection('goals'),
+  categories: () => db().collection('categories'),
   users: () => db().collection('users'),
   usernames: () => db().collection('usernames'),
   environments: () => db().collection('environments'),
@@ -102,7 +103,26 @@ export interface TransactionDoc {
   pending: boolean;
   logoUrl: string | null;
   updatedAt: string;
+  // Details from Plaid, stored when present (a sync update fills them in on older documents). Deliberately NOT stored:
+  // payment_meta (account / routing data), latitude / longitude.
+  originalDescription?: string;
+  authorizedDate?: string;
+  authorizedDatetime?: string;
+  datetime?: string;
+  paymentChannel?: string;
+  location?: TransactionLocation;
+  website?: string;
+  merchantEntityId?: string;
+  pfcConfidence?: string;
+  counterparties?: TransactionCounterparty[];
+  checkNumber?: string;
+  transactionCode?: string;
+  pendingTransactionId?: string;
+  isoCurrencyCode?: string;
 }
+
+export interface TransactionLocation { address?: string; city?: string; region?: string; postalCode?: string; country?: string; storeNumber?: string }
+export interface TransactionCounterparty { name: string; type?: string; website?: string; logoUrl?: string; confidenceLevel?: string }
 
 export interface RecurringCostDoc {
   /** The environment (household) that owns this document. */
@@ -115,6 +135,17 @@ export interface RecurringCostDoc {
   active: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CategoryDoc {
+  /** The environment (household) that owns this document. */
+  envId: string;
+  /** `c_<random>`: can never equal a built-in key. Also the document id. */
+  key: string;
+  label: string;
+  kind: 'spend' | 'income';
+  createdAt: string;
+  createdBy: string;
 }
 
 export interface GoalDoc {

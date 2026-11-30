@@ -9,6 +9,7 @@ import { FirestoreUserStore, type UserStore } from './lib/users';
 import { getConfig } from './lib/config';
 import { redactPlaidError } from './lib/plaid';
 import { authRouter } from './routes/auth';
+import { categoriesRouter } from './routes/categories';
 import { dataRouter } from './routes/data';
 import { environmentsRouter } from './routes/environments';
 import { platformRouter } from './routes/platform';
@@ -92,6 +93,7 @@ export function createApp(deps: AppDeps = {}): express.Express {
   app.use('/api/users', mw.requireEnvAdmin, usersRouter({ store, envStore, mw, now, bcryptCost: deps.bcryptCost }));
   app.use('/api/plaid', plaidRouter(envStore));
   app.use('/api', syncRouter());
+  app.use('/api', categoriesRouter());
   app.use('/api', dataRouter());
   app.use('/api', recurringCostsRouter());
   app.use('/api', goalsRouter());

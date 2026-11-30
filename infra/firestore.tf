@@ -114,3 +114,6 @@ resource "google_firestore_index" "snapshots_env_date" {
     order      = "ASCENDING"
   }
 }
+
+# Custom categories need no composite index: `categories` is read with where("envId" == ...) only, and the delete
+# reassignment reads transactions with where("envId" == ...) + where("category" == ...) (equality filters only).

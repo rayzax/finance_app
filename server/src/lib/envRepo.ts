@@ -1,4 +1,4 @@
-import { db, rawCol, type AccountDoc, type FinanceCollection, type GoalDoc, type ItemDoc, type RecurringCostDoc, type TransactionDoc } from './db';
+import { db, rawCol, type AccountDoc, type CategoryDoc, type FinanceCollection, type GoalDoc, type ItemDoc, type RecurringCostDoc, type TransactionDoc } from './db';
 
 /**
  * Environment-scoped repository. This is the ONLY way route and sync code reaches finance data:
@@ -99,6 +99,7 @@ export class EnvRepo {
   readonly settings: ScopedCollection<SettingDoc>;
   readonly recurringCosts: ScopedCollection<RecurringCostDoc>;
   readonly goals: ScopedCollection<GoalDoc>;
+  readonly categories: ScopedCollection<CategoryDoc>;
 
   constructor(readonly envId: string) {
     if (!envId || typeof envId !== 'string' || envId.includes(ID_SEP)) throw new Error('EnvRepo needs a valid environment id');
@@ -111,6 +112,7 @@ export class EnvRepo {
     this.settings = new ScopedCollection('settings', envId, true);
     this.recurringCosts = new ScopedCollection('recurringCosts', envId);
     this.goals = new ScopedCollection('goals', envId);
+    this.categories = new ScopedCollection('categories', envId);
   }
 }
 

@@ -19,17 +19,18 @@ const plaidMock = vi.hoisted(() => ({
     accountsGet: async ({ access_token }: { access_token: string }) => ({
       data: { accounts: [{ account_id: `acc-${access_token}`, name: `Checking ${access_token}`, official_name: null, mask: '1', type: 'depository', subtype: 'checking', balances: { current: 100, available: 100, limit: null, iso_currency_code: 'USD' } }] },
     }),
-    transactionsSync: async ({ access_token }: { access_token: string }) => ({
+    transactionsSync: async (args: { access_token: string }) => { plaidMock.syncArgs.push(args); const { access_token } = args; return {
       data: {
         added: [{ transaction_id: `tx-${access_token}`, account_id: `acc-${access_token}`, date: '2026-11-18', name: 'Shop', merchant_name: null, amount: 9, pending: false, personal_finance_category: { primary: 'GENERAL_MERCHANDISE', detailed: 'GENERAL_MERCHANDISE_OTHER_GENERAL_MERCHANDISE' } }],
         modified: [], removed: [], next_cursor: `cur-${access_token}`, has_more: false,
       },
-    }),
+    }; },
     transactionsRecurringGet: async () => ({ data: { inflow_streams: [], outflow_streams: [] } }),
     itemPublicTokenExchange: async () => ({ data: { item_id: 'item-new', access_token: 'tokNew' } }),
     linkTokenCreate: async (args: unknown) => { plaidMock.linkArgs.push(args); return { data: { link_token: 'link-1' } }; },
   },
   linkArgs: [] as unknown[],
+  syncArgs: [] as Record<string, any>[],
 }));
 vi.mock('./lib/plaid', async (orig) => ({ ...(await orig<typeof import('./lib/plaid')>()), plaid: () => plaidMock.client }));
 
@@ -55,6 +56,14 @@ beforeEach(async () => {
   await addItem('envB', 'item-B', 'tokB');
 });
 afterEach(() => setFirestoreForTests(null));
+
+describe('sync request options', () => {
+  it('asks Plaid for original descriptions and personal finance categories', async () => {
+    plaidMock.syncArgs.length = 0;
+    await syncItem('item-A');
+    expect(plaidMock.syncArgs[0].options).toEqual({ include_personal_finance_category: true, include_original_description: true });
+  });
+});
 
 describe('sync writes inherit the item\'s environment', () => {
   it('syncItem stamps accounts, transactions, recurring and the item with the item\'s env, and touches nothing of the other env', async () => {

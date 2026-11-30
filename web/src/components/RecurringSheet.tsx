@@ -3,11 +3,10 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api, errMsg } from '../api';
 import { money } from '../format';
 import { useCategories } from '../hooks';
-import type { DetectedStream, RecurringItem } from '../types';
+import { isSpendCat, type DetectedStream, type RecurringItem } from '../types';
 import { Sheet } from './Sheet';
 import { ErrorBanner } from './bits';
 
-const SKIP = new Set(['income', 'transfer']);
 const FREQ: Record<string, string> = { WEEKLY: 'Weekly', BIWEEKLY: 'Every 2 weeks', SEMI_MONTHLY: 'Twice a month', MONTHLY: 'Monthly', ANNUALLY: 'Yearly' };
 
 const parseAmount = (raw: string) => Number(raw.replace(/[$,\s]/g, ''));
@@ -113,7 +112,7 @@ export function RecurringSheet({ item, detected = [], onClose }: Props) {
       {field('Category',
         <select className="field" value={category} onChange={(e) => setCategory(e.target.value)}>
           {!cats.data && <option value={category}>{item?.categoryLabel ?? 'Bills & utilities'}</option>}
-          {cats.data?.filter((c) => !SKIP.has(c.key)).map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+          {cats.data?.filter(isSpendCat).map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
         </select>,
       )}
       <label style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

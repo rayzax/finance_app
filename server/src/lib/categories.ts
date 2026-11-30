@@ -24,9 +24,54 @@ export const CATEGORIES: CategoryDef[] = [
 ];
 
 const BY_KEY = new Map(CATEGORIES.map((c) => [c.key, c]));
+/**
+ * Built-in-only helpers. Route and sync code must NOT use these for anything a user can set: use the environment's
+ * `CategorySet` (below, loaded by `loadCategories`) so custom categories are recognised.
+ */
 export const isCategoryKey = (k: string): boolean => BY_KEY.has(k);
 export const categoryLabel = (k: string): string => BY_KEY.get(k)?.label ?? 'Other';
 export const SPEND_CATEGORIES = CATEGORIES.filter((c) => c.kind === 'spend');
+
+export const CUSTOM_LABEL_MAX = 32;
+export const CUSTOM_CATEGORY_CAP = 50;
+export type CustomKind = 'spend' | 'income';
+export interface CustomCategoryDef { key: string; label: string; kind: CustomKind }
+export type CategoryEntry = CategoryDef & { custom: boolean };
+
+/** Case-insensitive, trimmed form used to compare labels. */
+export const labelKey = (label: string): string => label.trim().toLowerCase();
+
+/**
+ * The categories one environment can use: the built-ins plus its own custom ones. Resolves keys to labels and kinds and
+ * answers "is this key valid here?" (a key of another environment is simply unknown).
+ */
+export class CategorySet {
+  readonly all: CategoryEntry[];
+  private readonly byKey = new Map<string, CategoryEntry>();
+  constructor(custom: CustomCategoryDef[] = []) {
+    const sorted = [...custom].sort((a, b) => a.label.localeCompare(b.label));
+    this.all = [
+      ...CATEGORIES.map((c) => ({ ...c, custom: false })),
+      ...sorted.map((c) => ({ key: c.key, label: c.label, kind: c.kind as Kind, custom: true })),
+    ];
+    for (const c of this.all) this.byKey.set(c.key, c);
+  }
+  get customList(): CategoryEntry[] { return this.all.filter((c) => c.custom); }
+  get spend(): CategoryEntry[] { return this.all.filter((c) => c.kind === 'spend'); }
+  isKey(k: unknown): k is string { return typeof k === 'string' && this.byKey.has(k); }
+  isSpendKey(k: unknown): k is string { return typeof k === 'string' && this.byKey.get(k)?.kind === 'spend'; }
+  get(k: string): CategoryEntry | undefined { return this.byKey.get(k); }
+  label(k: string): string { return this.byKey.get(k)?.label ?? 'Other'; }
+  kind(k: string): Kind { return this.byKey.get(k)?.kind ?? 'spend'; }
+  /** A label already taken (by a built-in or another custom category), ignoring `exceptKey`. */
+  labelTaken(label: string, exceptKey?: string): boolean {
+    const l = labelKey(label);
+    return this.all.some((c) => c.key !== exceptKey && labelKey(c.label) === l);
+  }
+}
+
+/** A set with only the built-ins (tests, and callers that have no environment). */
+export const BUILTIN_SET = new CategorySet();
 
 const PRIMARY_MAP: Record<string, string> = {
   TRANSPORTATION: 'transport',

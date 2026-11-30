@@ -2,24 +2,26 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { RecurringCostDoc, TransactionDoc } from '../lib/db';
 import type { EnvRepo } from '../lib/envRepo';
-import { SPEND_CATEGORIES, categoryLabel, normalizeMerchant } from '../lib/categories';
+import { normalizeMerchant, type CategorySet } from '../lib/categories';
 import { isMonth, monthOf, todayStr } from '../lib/dates';
+import { loadCategories } from '../lib/categoryLoader';
 import { Stream } from '../lib/forecast';
 import { costKey, dueDateIn, findPayment, merchantMatches, statusFor, PaymentTx } from '../lib/recurringCosts';
-import { loadAccounts, parseBody, round2 } from './util';
+import { categoriesFor, loadAccounts, parseBody, round2 } from './util';
 
 type CostRow = RecurringCostDoc & { id: string };
 
-const costOut = (c: CostRow) => ({
+const costOut = (c: CostRow, cats: CategorySet) => ({
   id: c.id, name: c.name, amount: c.amount, dayOfMonth: c.dayOfMonth, category: c.category,
-  categoryLabel: categoryLabel(c.category), matchMerchant: c.matchMerchant ?? null, active: c.active,
+  categoryLabel: cats.label(c.category), matchMerchant: c.matchMerchant ?? null, active: c.active,
 });
 
 /** Costs with their paid / due / overdue status for `month`. Shared by the list endpoint and the cash-flow forecast. */
-export async function loadCostsForMonth(repo: EnvRepo, month: string, today: string) {
-  const [costRows, txSnap] = await Promise.all([
+export async function loadCostsForMonth(repo: EnvRepo, month: string, today: string, catsIn?: CategorySet) {
+  const [costRows, txSnap, cats] = await Promise.all([
     repo.recurringCosts.list(),
     repo.transactions.query().where('month', '==', month).get(),
+    catsIn ?? loadCategories(repo),
   ]);
   const txs: PaymentTx[] = txSnap.docs.map((d) => {
     const t = d.data() as TransactionDoc;
@@ -30,7 +32,7 @@ export async function loadCostsForMonth(repo: EnvRepo, month: string, today: str
     const dueDate = dueDateIn(month, c.dayOfMonth);
     const paidTx = findPayment(c, txs);
     return {
-      ...costOut(c), dueDate, status: statusFor(dueDate, today, !!paidTx),
+      ...costOut(c, cats), dueDate, status: statusFor(dueDate, today, !!paidTx),
       paidTxId: paidTx?.id ?? null, paidDate: paidTx?.date ?? null,
     };
   }).sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.name.localeCompare(b.name));
@@ -40,7 +42,7 @@ export async function loadCostsForMonth(repo: EnvRepo, month: string, today: str
 const name = z.string().trim().min(1).max(80);
 const amount = z.number().finite().positive().max(1e7);
 const day = z.number().int().min(1).max(31);
-const category = z.string().refine((k) => SPEND_CATEGORIES.some((c) => c.key === k));
+const category = z.string().max(64);
 const merchant = z.string().trim().max(100).nullable();
 const normMerchant = (m: string | null | undefined) => (m ? normalizeMerchant(m) || null : null);
 
@@ -61,7 +63,7 @@ export function recurringCostsRouter(): Router {
     const month = req.query.month ? String(req.query.month) : monthOf(today);
     if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
     const repo = req.repo!;
-    const [{ items }, recSnap, accounts] = await Promise.all([loadCostsForMonth(repo, month, today), repo.recurring.query().get(), loadAccounts(repo)]);
+    const [{ items }, recSnap, accounts] = await Promise.all([loadCostsForMonth(repo, month, today, await categoriesFor(req)), repo.recurring.query().get(), loadAccounts(repo)]);
 
     const active = items.filter((i) => i.active);
     const paid = active.filter((i) => i.status === 'paid');
@@ -99,6 +101,8 @@ export function recurringCostsRouter(): Router {
   r.post('/recurring-costs', async (req, res) => {
     const body = parseBody(createSchema, req, res);
     if (!body) return;
+    const cats = await categoriesFor(req);
+    if (!cats.isSpendKey(body.category)) { res.status(400).json({ error: 'Invalid request' }); return; }
     const now = new Date().toISOString();
     const doc: Omit<RecurringCostDoc, 'envId'> = {
       name: body.name, amount: round2(body.amount), dayOfMonth: body.dayOfMonth, category: body.category,
@@ -106,13 +110,15 @@ export function recurringCostsRouter(): Router {
     };
     const doc2 = doc;
     const id = await req.repo!.recurringCosts.add(doc2);
-    res.status(201).json(costOut({ id, envId: req.repo!.envId, ...doc2 }));
+    res.status(201).json(costOut({ id, envId: req.repo!.envId, ...doc2 }, cats));
   });
 
   r.patch('/recurring-costs/:id', async (req, res) => {
     const body = parseBody(patchSchema, req, res);
     if (!body) return;
     const repo = req.repo!;
+    const cats = await categoriesFor(req);
+    if (body.category !== undefined && !cats.isSpendKey(body.category)) { res.status(400).json({ error: 'Invalid request' }); return; }
     const id = String(req.params.id);
     const patch: Partial<RecurringCostDoc> = { updatedAt: new Date().toISOString() };
     if (body.name !== undefined) patch.name = body.name;
@@ -122,7 +128,7 @@ export function recurringCostsRouter(): Router {
     if (body.matchMerchant !== undefined) patch.matchMerchant = normMerchant(body.matchMerchant);
     if (body.active !== undefined) patch.active = body.active;
     if (!(await repo.recurringCosts.merge(id, patch))) { res.status(404).json({ error: 'Recurring cost not found' }); return; }
-    res.json(costOut((await repo.recurringCosts.get(id))!));
+    res.json(costOut((await repo.recurringCosts.get(id))!, cats));
   });
 
   r.delete('/recurring-costs/:id', async (req, res) => {

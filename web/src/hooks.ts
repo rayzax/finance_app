@@ -1,6 +1,6 @@
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from './api';
-import type { Me, Person, PlatformEnv, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxPage } from './types';
+import type { TxDetail, Me, Person, PlatformEnv, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxPage } from './types';
 
 export const useSummary = (range: Range) =>
   useQuery({
@@ -36,7 +36,14 @@ export const useGoals = () =>
   useQuery({ queryKey: ['goals'], queryFn: () => api<GoalsResponse>('/api/goals'), staleTime: 60_000 });
 
 export const useCategories = () =>
-  useQuery({ queryKey: ['categories'], queryFn: () => api<Category[]>('/api/categories'), staleTime: Infinity });
+  useQuery({ queryKey: ['categories'], queryFn: () => api<Category[]>('/api/categories'), staleTime: 60_000 });
+
+/** After any category change: everything that shows a category label, bucket or limit must refetch. */
+export const invalidateCategoryData = (qc: QueryClient) =>
+  Promise.all(['categories', 'budgets', 'transactions', 'transaction', 'recurring', 'cashflow'].map((k) => qc.invalidateQueries({ queryKey: [k] })));
+
+export const useTransactionDetail = (id: string) =>
+  useQuery({ queryKey: ['transaction', id], queryFn: () => api<TxDetail>(`/api/transactions/${encodeURIComponent(id)}`), staleTime: 60_000 });
 
 export const useTransactions = (kind: string, q: string) =>
   useInfiniteQuery({

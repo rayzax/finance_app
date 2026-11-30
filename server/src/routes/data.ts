@@ -2,25 +2,20 @@ import { Router } from 'express';
 import { FieldPath } from '@google-cloud/firestore';
 import { z } from 'zod';
 import { deleteQuery, AccountDoc, TransactionDoc } from '../lib/db';
-import {
-  CATEGORIES, GROUP_LABELS, GROUP_ORDER, SPEND_CATEGORIES, categoryLabel, isCategoryKey, kindOf, normalizeMerchant, Group,
-} from '../lib/categories';
+import { GROUP_LABELS, GROUP_ORDER, normalizeMerchant, Group, type CategorySet } from '../lib/categories';
 import { addDays, dayLabel, daysLeftInMonth, isMonth, monthOf, rangeLabel, rangeStart, todayStr, Range } from '../lib/dates';
+import { confidenceLabel, pfcDetailedLabel, pfcPath, pfcPrimaryLabel } from '../lib/pfcLabels';
 import { buildForecast, Stream } from '../lib/forecast';
 import { computeTotals, writeSnapshot } from '../lib/sync';
 import { logPlaidError, modeOrSandbox, plaid, plaidErrorCode } from '../lib/plaid';
 import { decryptToken } from '../lib/crypto';
 import type { EnvRepo } from '../lib/envRepo';
-import { loadAccounts, parseBody, round2 } from './util';
+import { categoriesFor, loadAccounts, parseBody, round2 } from './util';
 import { loadCostsForMonth } from './recurringCosts';
 import { latestSyncAt } from './sync';
 
 export function dataRouter(): Router {
   const r = Router();
-
-  r.get('/categories', (_req, res) => {
-    res.json(CATEGORIES.map(({ key, label }) => ({ key, label })));
-  });
 
   // ---- summary ----
   r.get('/summary', async (req, res) => {
@@ -102,9 +97,9 @@ export function dataRouter(): Router {
 
   // ---- transactions ----
   type TxDoc = TransactionDoc & { id: string };
-  const txOut = (t: TxDoc, names: Map<string, string>) => ({
+  const txOut = (t: TxDoc, names: Map<string, string>, cats: CategorySet) => ({
     id: t.id, date: t.date, name: t.name, merchantName: t.merchantName, amount: t.amount, category: t.category,
-    categoryLabel: categoryLabel(t.category), kind: t.kind, pending: t.pending, logoUrl: t.logoUrl,
+    categoryLabel: cats.label(t.category), kind: t.kind, pending: t.pending, logoUrl: t.logoUrl,
     accountId: t.accountId, accountName: names.get(t.accountId) ?? '', userCategory: !!t.userCategory,
   });
 
@@ -117,7 +112,7 @@ export function dataRouter(): Router {
     const month = monthOf(today);
 
     const repo = req.repo!;
-    const accounts = await loadAccounts(repo);
+    const [accounts, cats] = await Promise.all([loadAccounts(repo), categoriesFor(req)]);
     const hidden = new Set(accounts.filter((a) => a.hidden).map((a) => a.id));
     const names = new Map(accounts.map((a) => [a.id, a.name]));
 
@@ -135,7 +130,7 @@ export function dataRouter(): Router {
       for (const d of snap.docs) {
         const t = { id: d.id, ...(d.data() as TransactionDoc) };
         if (hidden.has(t.accountId)) continue;
-        if (needle && !`${t.name} ${t.merchantName ?? ''} ${categoryLabel(t.category)}`.toLowerCase().includes(needle)) continue;
+        if (needle && !`${t.name} ${t.merchantName ?? ''} ${cats.label(t.category)}`.toLowerCase().includes(needle)) continue;
         if (picked.length === limit) { more = true; break; }
         picked.push(t);
       }
@@ -148,7 +143,7 @@ export function dataRouter(): Router {
     for (const t of picked) {
       let day = days[days.length - 1];
       if (!day || day.date !== t.date) { day = { date: t.date, label: dayLabel(t.date, today), items: [] }; days.push(day); }
-      day.items.push(txOut(t, names));
+      day.items.push(txOut(t, names, cats));
     }
     const lastPicked = picked[picked.length - 1];
     const nextCursor = more && lastPicked ? `${lastPicked.date}|${lastPicked.id}` : null;
@@ -165,30 +160,64 @@ export function dataRouter(): Router {
     res.json({ days, nextCursor, monthSpent: round2(monthSpent), monthEarned: round2(monthEarned), month });
   });
 
+  /** One transaction with everything Plaid told us. Env-scoped by id (another environment's id answers 404). */
+  r.get('/transactions/:id', async (req, res) => {
+    const repo = req.repo!;
+    const t = await repo.transactions.get(String(req.params.id));
+    if (!t) { res.status(404).json({ error: 'Transaction not found' }); return; }
+    const [account, cats] = await Promise.all([repo.accounts.get(t.accountId), categoriesFor(req)]);
+    const rule = t.userCategory ? undefined : await repo.merchantRules.get(normalizeMerchant(t.merchantName || t.name));
+    const categorizedBy = t.userCategory ? 'user' : rule && rule.category === t.category ? 'rule' : 'plaid';
+    const names = new Map(account ? [[account.id, account.name]] : []);
+    res.json({
+      ...txOut(t, names, cats),
+      accountMask: account?.mask ?? null,
+      categorizedBy,
+      plaidCategory: t.pfcPrimary ? {
+        primary: pfcPrimaryLabel(t.pfcPrimary), detailed: pfcDetailedLabel(t.pfcDetailed, t.pfcPrimary), path: pfcPath(t.pfcPrimary, t.pfcDetailed),
+        confidence: confidenceLabel(t.pfcConfidence),
+      } : null,
+      originalDescription: t.originalDescription ?? null,
+      authorizedDate: t.authorizedDate ?? null,
+      authorizedDatetime: t.authorizedDatetime ?? null,
+      datetime: t.datetime ?? null,
+      paymentChannel: t.paymentChannel ?? null,
+      location: t.location ?? null,
+      website: t.website ?? null,
+      merchantEntityId: t.merchantEntityId ?? null,
+      counterparties: t.counterparties ?? [],
+      checkNumber: t.checkNumber ?? null,
+      transactionCode: t.transactionCode ?? null,
+      pendingTransactionId: t.pendingTransactionId ?? null,
+      isoCurrencyCode: t.isoCurrencyCode ?? null,
+    });
+  });
+
   r.patch('/transactions/:id', async (req, res) => {
-    const body = parseBody(
-      z.object({ category: z.string().refine(isCategoryKey), applyToMerchant: z.boolean().optional() }).strict(), req, res);
+    const body = parseBody(z.object({ category: z.string().max(64), applyToMerchant: z.boolean().optional() }).strict(), req, res);
     if (!body) return;
     const repo = req.repo!;
+    const cats = await categoriesFor(req);
+    if (!cats.isKey(body.category)) { res.status(400).json({ error: 'Invalid request' }); return; }
     const txId = String(req.params.id);
     const t = await repo.transactions.get(txId);
     if (!t) { res.status(404).json({ error: 'Transaction not found' }); return; }
-    await repo.transactions.merge(txId, { category: body.category, userCategory: body.category, kind: kindOf(body.category), updatedAt: new Date().toISOString() });
+    await repo.transactions.merge(txId, { category: body.category, userCategory: body.category, kind: cats.kind(body.category), updatedAt: new Date().toISOString() });
     if (body.applyToMerchant) {
       const id = normalizeMerchant(t.merchantName || t.name);
       if (id) await repo.merchantRules.set(id, { category: body.category, updatedAt: new Date().toISOString() });
     }
     const accounts = await loadAccounts(repo);
     const names = new Map(accounts.map((a) => [a.id, a.name]));
-    res.json(txOut((await repo.transactions.get(txId))!, names));
+    res.json(txOut((await repo.transactions.get(txId))!, names, cats));
   });
 
   r.get('/transactions.csv', async (req, res) => {
     const month = String(req.query.month ?? monthOf(todayStr()));
     if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
     const repo = req.repo!;
-    const [snap, accounts] = await Promise.all([
-      repo.transactions.query().where('month', '==', month).orderBy('date', 'desc').get(), loadAccounts(repo),
+    const [snap, accounts, cats] = await Promise.all([
+      repo.transactions.query().where('month', '==', month).orderBy('date', 'desc').get(), loadAccounts(repo), categoriesFor(req),
     ]);
     const names = new Map(accounts.map((a) => [a.id, a.name]));
     // Neutralise spreadsheet formula injection in text cells.
@@ -200,7 +229,7 @@ export function dataRouter(): Router {
     const lines = ['Date,Name,Merchant,Category,Amount,Account,Pending'];
     for (const d of snap.docs) {
       const t = d.data() as TransactionDoc;
-      lines.push([t.date, cell(t.name), cell(t.merchantName), cell(categoryLabel(t.category)), t.amount.toFixed(2), cell(names.get(t.accountId)), t.pending ? 'yes' : 'no'].join(','));
+      lines.push([t.date, cell(t.name), cell(t.merchantName), cell(cats.label(t.category)), t.amount.toFixed(2), cell(names.get(t.accountId)), t.pending ? 'yes' : 'no'].join(','));
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="reserve-${month}.csv"`);
@@ -215,8 +244,8 @@ export function dataRouter(): Router {
     const month = req.query.month ? String(req.query.month) : monthOf(today);
     if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
     const repo = req.repo!;
-    const [limits, snap, accounts] = await Promise.all([
-      loadLimits(repo), repo.transactions.query().where('month', '==', month).where('kind', '==', 'spend').get(), loadAccounts(repo),
+    const [limits, snap, accounts, cats] = await Promise.all([
+      loadLimits(repo), repo.transactions.query().where('month', '==', month).where('kind', '==', 'spend').get(), loadAccounts(repo), categoriesFor(req),
     ]);
     const hidden = new Set(accounts.filter((a) => a.hidden).map((a) => a.id));
     const spentBy: Record<string, number> = {};
@@ -225,7 +254,7 @@ export function dataRouter(): Router {
       if (hidden.has(t.accountId)) continue;
       spentBy[t.category] = (spentBy[t.category] ?? 0) + t.amount;
     }
-    const categories = SPEND_CATEGORIES
+    const categories = cats.spend
       .map((c) => {
         const limit = limits[c.key] ?? 0;
         const spent = Math.max(0, round2(spentBy[c.key] ?? 0));
@@ -243,12 +272,11 @@ export function dataRouter(): Router {
   });
 
   r.put('/budgets', async (req, res) => {
-    const schema = z.object({
-      limits: z.record(z.string(), z.number().finite().min(0).max(1e9))
-        .refine((o) => Object.keys(o).every((k) => SPEND_CATEGORIES.some((c) => c.key === k))),
-    }).strict();
+    const schema = z.object({ limits: z.record(z.string(), z.number().finite().min(0).max(1e9)) }).strict();
     const body = parseBody(schema, req, res);
     if (!body) return;
+    const cats = await categoriesFor(req);
+    if (!Object.keys(body.limits).every((k) => cats.isSpendKey(k))) { res.status(400).json({ error: 'Invalid request' }); return; }
     await req.repo!.settings.set('budgets', { limits: body.limits, updatedAt: new Date().toISOString() });
     res.json({ ok: true });
   });
@@ -259,7 +287,7 @@ export function dataRouter(): Router {
     const asOf = todayStr();
     const [accounts, recSnap, snaps, costs] = await Promise.all([
       loadAccounts(repo), repo.recurring.query().get(), repo.snapshots.query().where('date', '>=', addDays(asOf, -35)).orderBy('date').get(),
-      loadCostsForMonth(repo, monthOf(asOf), asOf),
+      categoriesFor(req).then((c) => loadCostsForMonth(repo, monthOf(asOf), asOf, c)),
     ]);
     const manualCosts = costs.items.filter((c) => c.active).map((c) => ({
       name: c.name, amount: c.amount, dayOfMonth: c.dayOfMonth, matchMerchant: c.matchMerchant, paidThisMonth: c.status === 'paid',

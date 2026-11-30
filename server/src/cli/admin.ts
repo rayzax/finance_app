@@ -5,7 +5,8 @@ import { hashPassword } from '../lib/auth';
 import { resetConfig } from '../lib/config';
 import { rawCol } from '../lib/db';
 import { envPlaidMode, FirestoreEnvironmentStore, HOME_ENV_ID, HOME_ENV_NAME, setEnvPlaidMode } from '../lib/environments';
-import { countEnvItems } from '../lib/envRepo';
+import { countEnvItems, EnvRepo } from '../lib/envRepo';
+import { _resetSyncState, syncItem } from '../lib/sync';
 import { isPlaidMode } from '../lib/plaid';
 import { migratePlaidModes, runMigration } from '../lib/migrate';
 import { generateTemporaryPassword } from '../lib/passwordPolicy';
@@ -19,7 +20,11 @@ import { FirestoreUserStore, newUserDoc, normalizeUsername, USERNAME_RE, type St
  *   migrate                                   convert a single-household database to environments (idempotent)
  *   list-users                                username, platformOwner, memberships, mfaEnrolled, disabled (no secrets)
  *   list-envs                                 id, name, plaidMode (sandbox|production), members, linked items
- *   set-env-mode <env> <sandbox|production>   change an environment's Plaid mode (only while it has no linked items)
+ *   backfill-tx-details [--env <id|name>]     Re-fetch every linked item's transaction history so older transactions pick up
+                                            the extra Plaid details (bank description, location, ...). Resets each item's
+                                            sync cursor and syncs; hand-set categories are kept. Needs the Plaid keys in the
+                                            environment (PLAID_CLIENT_ID, PLAID_SECRET, PLAID_PRODUCTION_SECRET).
+  set-env-mode <env> <sandbox|production>   change an environment's Plaid mode (only while it has no linked items)
  *
  * Options: --project <id> (or GOOGLE_CLOUD_PROJECT), --database <name> (or FIRESTORE_DATABASE, default "finance"),
  *          --region <r> (KMS key location, default us-central1), --yes (skip the confirmation), --json (list-users, list-envs).
@@ -57,7 +62,7 @@ Options:
 Credentials: gcloud auth application-default login   (your own account; needs Firestore access on the project)`;
 
 interface Parsed { command: string; positional: string[]; flags: Map<string, string | true> }
-const VALUE_FLAGS = new Set(['project', 'database', 'region']);
+const VALUE_FLAGS = new Set(['project', 'database', 'region', 'env']);
 const BOOL_FLAGS = new Set(['reset-mfa', 'yes', 'json', 'help']);
 
 export function parseArgs(argv: string[]): Parsed {
@@ -108,7 +113,7 @@ export async function runCli(argv: string[], io: CliIo, deps: CliDeps = {}): Pro
       io.err(USAGE);
       return command || flags.has('help') ? 0 : 2;
     }
-    if (!['reset-password', 'migrate', 'list-users', 'list-envs', 'set-env-mode'].includes(command)) throw new CliError(`Unknown command "${command}"\n\n${USAGE}`);
+    if (!['reset-password', 'migrate', 'list-users', 'list-envs', 'set-env-mode', 'backfill-tx-details'].includes(command)) throw new CliError(`Unknown command "${command}"\n\n${USAGE}`);
 
     const target = resolveTarget(flags, env);
     process.env.GOOGLE_CLOUD_PROJECT = target.projectId;
@@ -168,6 +173,27 @@ export async function runCli(argv: string[], io: CliIo, deps: CliDeps = {}): Pro
           ...rows.map((r) => line([r.id, r.name, r.plaidMode + (r.plaidModeStored ? '' : '*'), String(r.members), String(r.items)]))].join('\n') + '\n');
         if (rows.some((r) => !r.plaidModeStored)) io.err('* no mode stored yet (treated as sandbox); it is written at the next server start or with: migrate');
       }
+      return 0;
+    }
+
+    if (command === 'backfill-tx-details') {
+      const all = await envs.list();
+      const want = flags.get('env') as string | undefined;
+      const picked = want ? all.filter((e) => e.id === want || e.name.toLowerCase() === want.toLowerCase()) : all;
+      if (!picked.length) throw new CliError(want ? `No environment "${want}". Run list-envs to see them.` : 'No environments.');
+      await confirm(`Re-sync the full transaction history of ${picked.length} environment(s) to fill in transaction details.`);
+      _resetSyncState();
+      const lines: string[] = [];
+      for (const e of picked) {
+        const repo = new EnvRepo(e.id);
+        for (const item of await repo.items.list()) {
+          await repo.items.merge(item.id, { cursor: null });
+          const res = await syncItem(item.id);
+          lines.push(`${e.id}/${item.institutionName}: ${res.status} (${res.added} transactions refreshed)`);
+        }
+      }
+      await record('cli_backfill_tx_details', { changes: lines.length ? lines : ['no items'] });
+      io.out(lines.join('\n') + (lines.length ? '\n' : ''));
       return 0;
     }
 

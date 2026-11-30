@@ -31,6 +31,9 @@ export const monthShort = (ym: string) => fmt({ month: 'short' }).format(day(ym 
 export const monthYearShort = (d: string) => fmt({ month: 'short', year: 'numeric' }).format(day(d));
 export const monthYear = (ym: string) => fmt({ month: 'long', year: 'numeric' }).format(day(ym + '-15'));
 
+/** Today as YYYY-MM-DD in the app's time zone. */
+export const todayISO = (): string => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+
 export function currentMonth(): string {
   const p = fmt({ year: 'numeric', month: '2-digit' }).formatToParts(new Date());
   const g = (t: string) => p.find((x) => x.type === t)?.value ?? '';

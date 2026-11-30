@@ -14,6 +14,7 @@ const P: Record<string, JSX.Element> = {
   chevron: <path d="M6 9l6 6 6-6" />,
   check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
   close: <path d="M6 6l12 12M18 6L6 18" />,
+  filter: <path d="M4 6h16M7 12h10M10 18h4" />,
 };
 
 export function Ico({ name, size = 18, sw = 1.7 }: { name: string; size?: number; sw?: number }) {

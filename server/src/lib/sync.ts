@@ -6,6 +6,7 @@ import { decryptToken } from './crypto';
 import { modeOrSandbox, plaid, plaidErrorCode, logPlaidError, PlaidNotConfiguredError, type PlaidMode } from './plaid';
 import { accountGroup, BUILTIN_SET, CategorySet, mapCategory, normalizeMerchant, GROUP_ORDER, LIABILITY_GROUPS, Group } from './categories';
 import { monthOf, todayStr } from './dates';
+import { refreshHistorySafe } from './history';
 
 const MUTATION_ERROR = 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION';
 const BATCH_LIMIT = 400;
@@ -186,7 +187,11 @@ export function syncAll(envId?: string): Promise<void> {
       : await listAllItems();
     for (const it of items) await syncItem(it.id);
     const envIds = envId ? [envId] : [...new Set(items.map((i) => i.envId))];
-    for (const e of envIds) await writeSnapshot(new EnvRepo(e));
+    for (const e of envIds) {
+      const repo = new EnvRepo(e);
+      await writeSnapshot(repo);
+      await refreshHistorySafe(repo);
+    }
   })().finally(() => { allInFlight.delete(key); });
   allInFlight.set(key, p);
   return p;
@@ -230,6 +235,8 @@ async function doSyncItem(itemId: string): Promise<SyncResult> {
     result.added = changes.added.length;
     result.modified = changes.modified.length;
     result.removed = changes.removed.length;
+    // Webhook-driven syncs (no snapshot run) still keep the net-worth history current once transactions arrive.
+    if (result.added + result.modified + result.removed > 0) await refreshHistorySafe(repo);
 
     // Cursor is saved only after all writes succeeded.
     await itemRef.set({ cursor: changes.nextCursor }, { merge: true });

@@ -1,5 +1,4 @@
-import { Router } from 'express';
-import { FieldPath } from '@google-cloud/firestore';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { deleteQuery, AccountDoc, TransactionDoc } from '../lib/db';
 import { GROUP_LABELS, GROUP_ORDER, normalizeMerchant, Group, type CategorySet } from '../lib/categories';
@@ -7,6 +6,8 @@ import { addDays, dayLabel, daysLeftInMonth, isMonth, monthOf, rangeLabel, range
 import { confidenceLabel, pfcDetailedLabel, pfcPath, pfcPrimaryLabel } from '../lib/pfcLabels';
 import { buildForecast, Stream } from '../lib/forecast';
 import { computeTotals, writeSnapshot } from '../lib/sync';
+import { loadHistory, mergeSeries, refreshHistorySafe } from '../lib/history';
+import { addToTotals, emptyTotals, hasMemoryFilters, merchantKey, needsRules, parseTxFilter, scanTransactions, type MatchCtx, type TxFilter } from '../lib/txFilters';
 import { logPlaidError, modeOrSandbox, plaid, plaidErrorCode } from '../lib/plaid';
 import { decryptToken } from '../lib/crypto';
 import type { EnvRepo } from '../lib/envRepo';
@@ -24,16 +25,20 @@ export function dataRouter(): Router {
     const range: Range = (['1M', '3M', '1Y', 'ALL'] as const).includes(q as Range) ? (q as Range) : '1M';
     const today = todayStr();
     const start = rangeStart(range, today);
-    const [accounts, snaps, lastSyncAt] = await Promise.all([
+    const [accounts, snaps, lastSyncAt, history] = await Promise.all([
       loadAccounts(repo),
       (start ? repo.snapshots.query().where('date', '>=', start) : repo.snapshots.query()).orderBy('date').get(),
       latestSyncAt(repo),
+      loadHistory(repo), // one document, rebuilt at sync time (see lib/history.ts)
     ]);
     const totals = computeTotals(accounts);
-    const series = snaps.docs
-      .map((d) => ({ date: String(d.data().date), value: Number(d.data().netWorth) }))
-      .filter((p) => p.date !== today);
+    // Real snapshots win; transaction-based estimates fill the days before the first snapshot and any gaps.
+    const series = mergeSeries(snaps.docs.map((d) => ({ date: String(d.data().date), netWorth: Number(d.data().netWorth) })), history.points, today, start);
     series.push({ date: today, value: totals.netWorth }); // live value for today
+    const firstReal = series.find((p) => !p.estimated)?.date ?? today;
+    const estimate = series.some((p) => p.estimated)
+      ? { until: firstReal, hasInvestments: history.hasInvestments && accounts.some((a) => !a.hidden && (a.group === 'investments' || a.group === 'retirement')) }
+      : null;
     const delta = series.length > 1 ? round2(series[series.length - 1].value - series[0].value) : 0;
 
     const visible = accounts.filter((a) => !a.hidden);
@@ -48,7 +53,7 @@ export function dataRouter(): Router {
 
     res.json({
       netWorth: totals.netWorth, assets: totals.assets, liabilities: totals.liabilities,
-      delta, deltaLabel: rangeLabel(range), series, groups, lastSyncAt, hasAccounts: accounts.length > 0,
+      delta, deltaLabel: rangeLabel(range), series, estimate, groups, lastSyncAt, hasAccounts: accounts.length > 0,
     });
   });
 
@@ -92,6 +97,7 @@ export function dataRouter(): Router {
       return;
     }
     await writeSnapshot(repo);
+    await refreshHistorySafe(repo);
     res.json(accountOut((await repo.accounts.get(id))!));
   });
 
@@ -103,40 +109,44 @@ export function dataRouter(): Router {
     accountId: t.accountId, accountName: names.get(t.accountId) ?? '', userCategory: !!t.userCategory,
   });
 
+  /** Shared by the list, the CSV and the facets: the parsed filter plus what the predicate needs. */
+  const filterCtx = async (req: Request, f: TxFilter): Promise<{ ctx: MatchCtx; names: Map<string, string> }> => {
+    const repo = req.repo!;
+    const [accounts, cats, rules] = await Promise.all([
+      loadAccounts(repo), categoriesFor(req),
+      needsRules(f) ? repo.merchantRules.list() : Promise.resolve([]),
+    ]);
+    return {
+      ctx: {
+        cats, hiddenAccounts: new Set(accounts.filter((a) => a.hidden).map((a) => a.id)),
+        rules: new Map(rules.filter((d) => cats.isKey(d.category)).map((d) => [d.id, String(d.category)])),
+      },
+      names: new Map(accounts.map((a) => [a.id, a.name])),
+    };
+  };
+
   r.get('/transactions', async (req, res) => {
-    const kind = ['spend', 'income', 'transfer'].includes(String(req.query.kind)) ? String(req.query.kind) : undefined;
-    const needle = String(req.query.q ?? '').trim().toLowerCase();
+    const parsed = parseTxFilter(req.query);
+    if (!parsed.ok) { res.status(400).json({ error: 'Invalid request' }); return; }
+    const f = parsed.filter;
     const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? '50'), 10) || 50, 1), 200);
     const before = typeof req.query.before === 'string' && /^\d{4}-\d{2}-\d{2}\|[^/]+$/.test(req.query.before) ? req.query.before : undefined;
+    const cursor = before ? (before.split('|') as [string, string]) : undefined;
     const today = todayStr();
-    const month = monthOf(today);
 
     const repo = req.repo!;
-    const [accounts, cats] = await Promise.all([loadAccounts(repo), categoriesFor(req)]);
-    const hidden = new Set(accounts.filter((a) => a.hidden).map((a) => a.id));
-    const names = new Map(accounts.map((a) => [a.id, a.name]));
+    const { ctx, names } = await filterCtx(req, f);
+    const { cats } = ctx;
 
-    let base: FirebaseFirestore.Query = repo.transactions.query();
-    if (kind) base = base.where('kind', '==', kind);
-    base = base.orderBy('date', 'desc').orderBy(FieldPath.documentId(), 'desc');
-    let cursor = before ? before.split('|') : undefined;
-
+    // The first page scans the whole filtered set once for its totals; later pages stop as soon as they are full.
     const picked: TxDoc[] = [];
     let more = false;
-    const pageSize = needle ? 500 : limit + 21;
-    for (let i = 0; i < 40 && !more; i++) {
-      const q = cursor ? base.startAfter(cursor[0], cursor[1]).limit(pageSize) : base.limit(pageSize);
-      const snap = await q.get();
-      for (const d of snap.docs) {
-        const t = { id: d.id, ...(d.data() as TransactionDoc) };
-        if (hidden.has(t.accountId)) continue;
-        if (needle && !`${t.name} ${t.merchantName ?? ''} ${cats.label(t.category)}`.toLowerCase().includes(needle)) continue;
-        if (picked.length === limit) { more = true; break; }
-        picked.push(t);
-      }
-      if (snap.size < pageSize) break;
-      const last = snap.docs[snap.docs.length - 1];
-      cursor = [String(last.data().date), last.id];
+    const totals = cursor ? null : emptyTotals();
+    const pageSize = totals ? 500 : hasMemoryFilters(f) ? 500 : limit + 21;
+    for await (const t of scanTransactions(repo.transactions.query(), f, ctx, { cursor, pageSize })) {
+      if (totals) addToTotals(totals, t);
+      if (picked.length < limit) picked.push(t);
+      else if (!more) { more = true; if (!totals) break; }
     }
 
     const days: { date: string; label: string; items: ReturnType<typeof txOut>[] }[] = [];
@@ -147,17 +157,31 @@ export function dataRouter(): Router {
     }
     const lastPicked = picked[picked.length - 1];
     const nextCursor = more && lastPicked ? `${lastPicked.date}|${lastPicked.id}` : null;
+    // `totals` (first page only): over the whole filtered set, not just this page.
+    res.json({ days, nextCursor, totals: totals && { count: totals.count, spent: Math.max(0, round2(totals.spent)), earned: round2(totals.earned) } });
+  });
 
-    // Month totals (refunds reduce spending; income amounts are negative in Plaid's sign).
-    const mSnap = await repo.transactions.query().where('month', '==', month).get();
-    let monthSpent = 0, monthEarned = 0;
-    for (const d of mSnap.docs) {
+  /** Options for the filter sheet: this environment's merchants (with counts) and visible accounts. */
+  r.get('/transactions/facets', async (req, res) => {
+    const repo = req.repo!;
+    const accounts = (await loadAccounts(repo)).filter((a) => !a.hidden);
+    const visible = new Set(accounts.map((a) => a.id));
+    const snap = await repo.transactions.query().get();
+    const m = new Map<string, { key: string; label: string; count: number }>();
+    for (const d of snap.docs) {
       const t = d.data() as TransactionDoc;
-      if (hidden.has(t.accountId)) continue;
-      if (t.kind === 'spend') monthSpent += t.amount;
-      else if (t.kind === 'income') monthEarned -= t.amount;
+      if (!visible.has(t.accountId)) continue;
+      const key = merchantKey(t);
+      if (!key) continue;
+      const cur = m.get(key);
+      if (cur) cur.count++; else m.set(key, { key, label: t.merchantName || t.name, count: 1 });
     }
-    res.json({ days, nextCursor, monthSpent: round2(monthSpent), monthEarned: round2(monthEarned), month });
+    res.json({
+      merchants: [...m.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+      accounts: accounts
+        .sort((a, b) => a.institutionName.localeCompare(b.institutionName) || a.name.localeCompare(b.name))
+        .map((a) => ({ id: a.id, name: a.name, mask: a.mask, institutionName: a.institutionName })),
+    });
   });
 
   /** One transaction with everything Plaid told us. Env-scoped by id (another environment's id answers 404). */
@@ -213,13 +237,11 @@ export function dataRouter(): Router {
   });
 
   r.get('/transactions.csv', async (req, res) => {
-    const month = String(req.query.month ?? monthOf(todayStr()));
-    if (!isMonth(month)) { res.status(400).json({ error: 'Invalid month' }); return; }
+    const parsed = parseTxFilter(req.query);
+    if (!parsed.ok) { res.status(400).json({ error: 'Invalid request' }); return; }
+    const f = parsed.filter;
     const repo = req.repo!;
-    const [snap, accounts, cats] = await Promise.all([
-      repo.transactions.query().where('month', '==', month).orderBy('date', 'desc').get(), loadAccounts(repo), categoriesFor(req),
-    ]);
-    const names = new Map(accounts.map((a) => [a.id, a.name]));
+    const { ctx, names } = await filterCtx(req, f);
     // Neutralise spreadsheet formula injection in text cells.
     const cell = (v: unknown) => {
       let s = String(v ?? '');
@@ -227,12 +249,13 @@ export function dataRouter(): Router {
       return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const lines = ['Date,Name,Merchant,Category,Amount,Account,Pending'];
-    for (const d of snap.docs) {
-      const t = d.data() as TransactionDoc;
-      lines.push([t.date, cell(t.name), cell(t.merchantName), cell(cats.label(t.category)), t.amount.toFixed(2), cell(names.get(t.accountId)), t.pending ? 'yes' : 'no'].join(','));
+    // The same filters as the list: the export is the filtered set (no month and no dates: everything).
+    for await (const t of scanTransactions(repo.transactions.query(), f, ctx, { pageSize: 500 })) {
+      lines.push([t.date, cell(t.name), cell(t.merchantName), cell(ctx.cats.label(t.category)), t.amount.toFixed(2), cell(names.get(t.accountId)), t.pending ? 'yes' : 'no'].join(','));
     }
+    const label = f.month ?? (f.from || f.to ? `${f.from ?? 'start'}_${f.to ?? 'now'}` : 'all');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="reserve-${month}.csv"`);
+    res.setHeader('Content-Disposition', `attachment; filename="reserve-${label}.csv"`);
     res.send(lines.join('\n') + '\n');
   });
 
@@ -325,6 +348,7 @@ export function dataRouter(): Router {
     await repo.recurring.delete(id);
     await repo.items.delete(id);
     await writeSnapshot(repo);
+    await refreshHistorySafe(repo);
     res.json({ ok: true });
   });
 

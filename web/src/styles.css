@@ -99,6 +99,16 @@ select.field{padding-right:36px;background-image:none}
 .search input::placeholder{color:#8E9891}
 .search:focus-within{border-color:var(--gold)}
 
+/* activity filters */
+.badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:9px;
+  background:var(--gold);color:#0C1411;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.fchips{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.fchip{display:inline-flex;align-items:center;gap:8px;min-height:44px;max-width:100%;padding:0 12px 0 14px;border-radius:22px;
+  border:1px solid rgba(201,168,106,.28);background:var(--gold-tint);color:var(--ivory);font-size:13px;font-weight:500}
+.fchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.fchip svg{color:var(--gold)}
+.chart-note{font-size:12px;line-height:1.45;color:var(--muted);text-align:center}
+
 /* bars */
 .bar{height:6px;border-radius:3px;background:var(--track);overflow:hidden}
 .bar>i{display:block;height:100%;border-radius:3px;background:var(--gold)}

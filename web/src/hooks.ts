@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from './api';
-import type { TxDetail, Me, Person, PlatformEnv, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxPage } from './types';
+import type { TxDetail, Me, Person, PlatformEnv, AccountsResponse, Budgets, Cashflow, Category, GoalsResponse, Range, RecurringCosts, Summary, TxFacets, TxPage } from './types';
 
 export const useSummary = (range: Range) =>
   useQuery({
@@ -49,20 +49,23 @@ export const invalidateCategoryData = (qc: QueryClient) =>
 export const useTransactionDetail = (id: string) =>
   useQuery({ queryKey: ['transaction', id], queryFn: () => api<TxDetail>(`/api/transactions/${encodeURIComponent(id)}`), staleTime: 60_000 });
 
-export const useTransactions = (kind: string, q: string) =>
+/** `params`: the API query string of the active filters (see apiParams in txFilters.ts). */
+export const useTransactions = (params: string) =>
   useInfiniteQuery({
-    queryKey: ['transactions', kind, q],
+    queryKey: ['transactions', params],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => {
-      const p = new URLSearchParams({ limit: '50' });
-      if (kind) p.set('kind', kind);
-      if (q) p.set('q', q);
+      const p = new URLSearchParams(params);
+      p.set('limit', '50');
       if (pageParam) p.set('before', pageParam);
       return api<TxPage>(`/api/transactions?${p}`);
     },
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     staleTime: 30_000,
   });
+
+export const useTxFacets = (enabled: boolean) =>
+  useQuery({ queryKey: ['transactions', 'facets'], queryFn: () => api<TxFacets>('/api/transactions/facets'), enabled, staleTime: 60_000 });
 
 export function useSyncAll() {
   const qc = useQueryClient();

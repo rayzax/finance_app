@@ -8,7 +8,10 @@ export interface Summary {
   liabilities: number;
   delta: number;
   deltaLabel: string;
-  series: { date: string; value: number }[];
+  /** `estimated`: reconstructed from transactions (no real snapshot that day). */
+  series: { date: string; value: number; estimated?: true }[];
+  /** Present when the series has estimated days: where the real history starts, and whether investment market moves are missing. */
+  estimate: { until: string; hasInvestments: boolean } | null;
   groups: { group: Group; label: string; total: number; count: number; subtitle: string }[];
   lastSyncAt: string | null;
   hasAccounts: boolean;
@@ -74,9 +77,12 @@ export interface TxDetail extends Tx {
 export interface TxPage {
   days: { date: string; label: string; items: Tx[] }[];
   nextCursor: string | null;
-  monthSpent: number;
-  monthEarned: number;
-  month: string;
+  /** First page only: over the whole filtered set. */
+  totals: { count: number; spent: number; earned: number } | null;
+}
+export interface TxFacets {
+  merchants: { key: string; label: string; count: number }[];
+  accounts: { id: string; name: string; mask: string | null; institutionName: string }[];
 }
 
 export interface BudgetCategory {

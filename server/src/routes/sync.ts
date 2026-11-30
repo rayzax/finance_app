@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { EnvRepo } from '../lib/envRepo';
+import { refreshHistorySafe } from '../lib/history';
 import { claimManualSync, syncAll, syncItem, writeSnapshot } from '../lib/sync';
 
 export async function latestSyncAt(repo: EnvRepo): Promise<string | null> {
@@ -30,6 +31,7 @@ export function syncRouter(): Router {
     if (!(await repo.items.get(id))) { res.status(404).json({ error: 'Item not found' }); return; }
     const result = await syncItem(id);
     await writeSnapshot(repo);
+    await refreshHistorySafe(repo);
     const item = (await repo.items.get(id))!;
     res.json({ ok: true, status: result.status, lastSyncAt: item.lastSyncAt ?? null });
   });

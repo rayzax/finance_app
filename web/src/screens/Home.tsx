@@ -76,7 +76,7 @@ export default function Home() {
             <span className="muted">{s.deltaLabel}</span>
           </div>
         </div>
-        <NetWorthChart series={s.series} />
+        <NetWorthChart series={s.series} estimate={s.estimate} />
         <div className="seg" role="group" aria-label="Chart range">
           {RANGES.map((r) => <button key={r.k} aria-pressed={r.k === range} onClick={() => setRange(r.k)}>{r.label}</button>)}
         </div>

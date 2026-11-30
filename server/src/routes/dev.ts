@@ -3,6 +3,7 @@ import { Products } from 'plaid';
 import { envPlaidMode, type EnvironmentStore } from '../lib/environments';
 import { logPlaidError, plaid } from '../lib/plaid';
 import { writeSnapshot } from '../lib/sync';
+import { refreshHistorySafe } from '../lib/history';
 import { createItemFromPublicToken } from './plaid';
 
 /** Non-production only: links a Plaid sandbox item and syncs it. */
@@ -15,6 +16,7 @@ export function devRouter(envStore: EnvironmentStore): Router {
       const pt = await plaid('sandbox').sandboxPublicTokenCreate({ institution_id: 'ins_109508', initial_products: [Products.Transactions] });
       const itemId = await createItemFromPublicToken(repo, pt.data.public_token, { institution_id: 'ins_109508', name: 'First Platypus Bank' }, 'sandbox');
       await writeSnapshot(repo);
+      await refreshHistorySafe(repo);
       res.json({ ok: true, itemId });
     } catch (e) {
       logPlaidError('dev seed', e);

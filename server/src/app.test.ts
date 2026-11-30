@@ -87,7 +87,7 @@ describe('session enforcement on protected routes', () => {
   it('a protected route with a valid cookie is reachable (categories needs no database)', async () => {
     const res = await request(app).get('/api/categories').set('Cookie', cookieHeader());
     expect(res.status).toBe(200);
-    expect(res.body).toEqual(expect.arrayContaining([{ key: 'groceries', label: 'Groceries' }]));
+    expect(res.body).toEqual(expect.arrayContaining([{ key: 'groceries', label: 'Groceries', kind: 'spend', custom: false, required: false }]));
   });
 
   it('unknown /api routes without a session are 401, not 404 (no route enumeration)', async () => {

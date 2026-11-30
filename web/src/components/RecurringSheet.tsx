@@ -25,7 +25,9 @@ export function RecurringSheet({ item, detected = [], onClose }: Props) {
   const [name, setName] = useState(item?.name ?? '');
   const [amount, setAmount] = useState(item ? String(item.amount) : '');
   const [dayOfMonth, setDay] = useState(item ? String(item.dayOfMonth) : '');
-  const [category, setCategory] = useState(item?.category ?? 'bills');
+  const [chosen, setCategory] = useState(item?.category ?? 'bills');
+  // The default (Bills & utilities) or the saved category may have been deleted for this household: fall back to Other.
+  const category = cats.data && !cats.data.some((c) => c.key === chosen && isSpendCat(c)) ? 'other' : chosen;
   const [merchant, setMerchant] = useState(item?.matchMerchant ?? '');
   const [active, setActive] = useState(item?.active ?? true);
   const [confirm, setConfirm] = useState(false);

@@ -35,8 +35,12 @@ export const useRecurringCosts = (month: string) =>
 export const useGoals = () =>
   useQuery({ queryKey: ['goals'], queryFn: () => api<GoalsResponse>('/api/goals'), staleTime: 60_000 });
 
-export const useCategories = () =>
-  useQuery({ queryKey: ['categories'], queryFn: () => api<Category[]>('/api/categories'), staleTime: 60_000 });
+export const useCategories = (includeDeleted = false) =>
+  useQuery({
+    queryKey: ['categories', includeDeleted ? 'with-deleted' : 'visible'],
+    queryFn: () => api<Category[]>(`/api/categories${includeDeleted ? '?includeDeleted=1' : ''}`),
+    staleTime: 60_000,
+  });
 
 /** After any category change: everything that shows a category label, bucket or limit must refetch. */
 export const invalidateCategoryData = (qc: QueryClient) =>

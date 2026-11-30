@@ -125,7 +125,8 @@ export function buildTransactionDoc(
   ctx: { envId: string; itemId: string; existingUserCategory?: string | null; merchantRule?: string | null; now?: string; cats?: CategorySet },
 ): TransactionDoc {
   const pfc = tx.personal_finance_category;
-  const mapped = mapCategory(pfc?.primary, pfc?.detailed);
+  // Plaid's mapping lands in a built-in this environment may have deleted: follow its recorded reassignment.
+  const mapped = (ctx.cats ?? BUILTIN_SET).resolve(mapCategory(pfc?.primary, pfc?.detailed));
   const userCategory = ctx.existingUserCategory || null;
   const category = userCategory || ctx.merchantRule || mapped;
   return {

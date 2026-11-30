@@ -21,7 +21,7 @@ export class EnvMismatchError extends Error {
 
 type Doc<T> = T & { id: string };
 export interface SnapshotDoc { envId: string; date: string; netWorth: number; assets: number; liabilities: number; groups: Record<string, number>; balances: Record<string, number> }
-export interface SettingDoc { envId: string; limits?: Record<string, number>; updatedAt?: string }
+export interface SettingDoc { envId: string; limits?: Record<string, number>; overrides?: Record<string, { label?: string; deleted?: true; reassignTo?: string }>; updatedAt?: string }
 export interface MerchantRuleDoc { envId: string; category: string; updatedAt: string }
 export interface RecurringStreamsDoc { envId: string; inflow: unknown[]; outflow: unknown[]; updatedAt: string }
 

@@ -11,6 +11,7 @@ export type AuditEvent =
   | 'env_created' | 'env_renamed' | 'env_deleted' | 'env_switched' | 'env_migrated' | 'env_mode_changed'
   | 'membership_added' | 'membership_removed' | 'membership_role_changed' | 'user_disabled' | 'user_enabled'
   | 'category_created' | 'category_renamed' | 'category_deleted'
+  | 'builtin_category_renamed' | 'builtin_category_deleted' | 'builtin_category_restored' | 'builtin_categories_restored'
   | 'password_policy_upgrade_required'
   | 'cli_reset_password' | 'cli_migrate' | 'cli_set_env_mode' | 'cli_list_envs' | 'cli_list_users' | 'cli_bootstrap_owner' | 'cli_backfill_tx_details'
   | 'logout';

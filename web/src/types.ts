@@ -110,8 +110,12 @@ export interface Category {
   key: string;
   label: string;
   /** Present on custom categories only. Built-ins: income and transfer by key, everything else spending. */
-  kind?: 'spend' | 'income';
+  kind?: 'spend' | 'income' | 'transfer';
   custom?: boolean;
+  /** other, income and transfer: can be renamed, never deleted. */
+  required?: boolean;
+  /** Only in the includeDeleted listing: a built-in this household deleted (label is the default). */
+  deleted?: boolean;
 }
 
 export const catKind = (c: Pick<Category, 'key' | 'kind'>): 'spend' | 'income' | 'transfer' =>

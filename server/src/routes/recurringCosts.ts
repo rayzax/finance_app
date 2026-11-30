@@ -47,7 +47,7 @@ const merchant = z.string().trim().max(100).nullable();
 const normMerchant = (m: string | null | undefined) => (m ? normalizeMerchant(m) || null : null);
 
 const createSchema = z.object({
-  name, amount, dayOfMonth: day, category: category.default('bills'),
+  name, amount, dayOfMonth: day, category: category.optional(),
   matchMerchant: merchant.optional(), active: z.boolean().optional(),
 }).strict();
 const patchSchema = z.object({
@@ -102,10 +102,12 @@ export function recurringCostsRouter(): Router {
     const body = parseBody(createSchema, req, res);
     if (!body) return;
     const cats = await categoriesFor(req);
-    if (!cats.isSpendKey(body.category)) { res.status(400).json({ error: 'Invalid request' }); return; }
+    // The default is Bills & utilities, or wherever that built-in was moved when this environment deleted it.
+    const chosen = body.category ?? cats.resolve('bills');
+    if (!cats.isSpendKey(chosen)) { res.status(400).json({ error: 'Invalid request' }); return; }
     const now = new Date().toISOString();
     const doc: Omit<RecurringCostDoc, 'envId'> = {
-      name: body.name, amount: round2(body.amount), dayOfMonth: body.dayOfMonth, category: body.category,
+      name: body.name, amount: round2(body.amount), dayOfMonth: body.dayOfMonth, category: chosen,
       matchMerchant: normMerchant(body.matchMerchant), active: body.active ?? true, createdAt: now, updatedAt: now,
     };
     const doc2 = doc;

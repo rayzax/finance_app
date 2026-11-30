@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setAuditSink } from './lib/audit';
-import { CATEGORIES, CategorySet, CUSTOM_CATEGORY_CAP } from './lib/categories';
+import { CATEGORIES, CategorySet, REQUIRED_KEYS, CUSTOM_CATEGORY_CAP } from './lib/categories';
 import { newCategoryKey } from './lib/customCategories';
 import { encryptToken } from './lib/crypto';
 import { _resetSyncState, syncItem } from './lib/sync';
@@ -40,7 +40,7 @@ beforeEach(async () => {
   carol = await w.user('carol', { envA: 'member' });
   bob = await w.user('bob', { envB: 'admin' });
   events = [];
-  setAuditSink((l) => { const o = JSON.parse(l); if (String(o.event).startsWith('category_')) events.push(o); });
+  setAuditSink((l) => { const o = JSON.parse(l); if (/^(builtin_)?categor(y|ies)_/.test(String(o.event))) events.push(o); });
 });
 afterEach(() => { resetWorld(); setAuditSink(null); });
 
@@ -60,8 +60,8 @@ describe('custom categories: CRUD and validation', () => {
     // another member of the same environment sees and renames it
     const list = await w.get('/api/categories', carol.cookie);
     expect(list.body).toHaveLength(CATEGORIES.length + 1);
-    expect(list.body.find((c: { key: string }) => c.key === 'groceries')).toEqual({ key: 'groceries', label: 'Groceries' });
-    expect(custom(list.body)).toEqual([{ key: res.body.key, label: 'Pet care', kind: 'spend', custom: true }]);
+    expect(list.body.find((c: { key: string }) => c.key === 'groceries')).toEqual({ key: 'groceries', label: 'Groceries', kind: 'spend', custom: false, required: false });
+    expect(custom(list.body)).toEqual([{ key: res.body.key, label: 'Pet care', kind: 'spend', custom: true, required: false }]);
     const ren = await w.send('patch', `/api/categories/${res.body.key}`, carol.cookie, { label: 'Pets' });
     expect(ren.status).toBe(200);
     expect(ren.body.label).toBe('Pets');
@@ -101,8 +101,8 @@ describe('custom categories: CRUD and validation', () => {
     const builtin = new Set(CATEGORIES.map((c) => c.key));
     for (let i = 0; i < 200; i++) { const k = newCategoryKey(); expect(k.startsWith('c_')).toBe(true); expect(builtin.has(k)).toBe(false); }
     expect(CATEGORIES.every((c) => !c.key.startsWith('c_'))).toBe(true);
-    expect((await w.send('patch', '/api/categories/groceries', alice.cookie, { label: 'Food' })).status).toBe(400);
-    expect((await w.send('delete', '/api/categories/groceries', alice.cookie)).status).toBe(400);
+    expect((await w.send('patch', '/api/categories/groceries', alice.cookie, { kind: 'income' })).status).toBe(400); // type of a built-in is fixed
+    expect((await w.send('delete', '/api/categories/other', alice.cookie)).status).toBe(400); // required
     expect((await w.send('patch', '/api/categories/c_nope', alice.cookie, { label: 'Food' })).status).toBe(404);
   });
 
@@ -271,5 +271,141 @@ describe('CategorySet', () => {
     expect(s.label('c_b')).toBe('Other');
     expect(s.labelTaken('zed')).toBe(true);
     expect(s.labelTaken('zed', 'c_a')).toBe(false);
+  });
+});
+
+describe('built-in categories are customizable per environment', () => {
+  const del = (cookie: string, key: string, to?: string) => w.send('delete', `/api/categories/${key}${to ? `?reassignTo=${to}` : ''}`, cookie);
+  const keys = async (cookie: string) => (await w.get('/api/categories', cookie)).body.map((c: { key: string }) => c.key);
+
+  it('renames a built-in for this environment only; budgets, CSV and search use the new label', async () => {
+    await w.seedFinance('envA'); await w.seedFinance('envB');
+    const ren = await w.send('patch', '/api/categories/dining', alice.cookie, { label: 'Eating out' });
+    expect(ren.status).toBe(200);
+    expect(ren.body).toMatchObject({ key: 'dining', label: 'Eating out', custom: false });
+    expect(events.map((e) => e.event)).toContain('builtin_category_renamed');
+    expect((await w.get('/api/budgets', alice.cookie)).body.categories.find((c: { key: string }) => c.key === 'dining').label).toBe('Eating out');
+    expect((await w.get('/api/transactions.csv', alice.cookie)).text).toContain(',Eating out,');
+    expect((await w.get('/api/transactions?q=eating', alice.cookie)).body.days[0].items[0].categoryLabel).toBe('Eating out');
+    // env B untouched
+    expect((await w.get('/api/budgets', bob.cookie)).body.categories.find((c: { key: string }) => c.key === 'dining').label).toBe('Dining out');
+    // the new label is taken; the old one is free
+    expect((await create(alice.cookie, 'eating OUT')).status).toBe(409);
+    expect((await create(alice.cookie, 'Dining out')).status).toBe(201);
+    // renaming back to the default clears the override
+    expect((await w.send('patch', '/api/categories/dining', alice.cookie, { label: 'Dining out' })).status).toBe(409); // now taken by the custom one
+    expect((await w.repo('envA').settings.get('categoryOverrides'))?.overrides).toEqual({ dining: { label: 'Eating out' } });
+  });
+
+  it('required categories can be renamed but not deleted', async () => {
+    for (const k of [...REQUIRED_KEYS]) {
+      expect((await del(alice.cookie, k)).status, k).toBe(400);
+      expect((await w.send('patch', `/api/categories/${k}`, alice.cookie, { label: `${k} renamed` })).status).toBe(200);
+    }
+    const list = (await w.get('/api/categories', alice.cookie)).body;
+    expect(list.filter((c: { required: boolean }) => c.required).map((c: { key: string }) => c.key).sort()).toEqual(['income', 'other', 'transfer']);
+  });
+
+  it('deleting a built-in moves its data, hides it everywhere, and leaves other environments alone', async () => {
+    await w.seedFinance('envA'); await w.seedFinance('envB');
+    const r = w.repo('envA');
+    await r.merchantRules.set('cafe', { category: 'dining', updatedAt: 'x' });
+    await r.recurringCosts.add({ name: 'Meal kit', amount: 9, dayOfMonth: 2, category: 'dining', matchMerchant: null, active: true, createdAt: 'x', updatedAt: 'x' });
+    await r.settings.set('budgets', { limits: { dining: 30, other: 5 }, updatedAt: 'x' });
+    expect((await w.get('/api/categories/dining/usage', alice.cookie)).body).toEqual({ transactions: 1, rules: 1, budget: true, recurring: 1 });
+    const res = await del(alice.cookie, 'dining');
+    expect(res.body).toEqual({ ok: true, moved: 1 });
+    expect(events.map((e) => e.event)).toContain('builtin_category_deleted');
+    expect(await keys(alice.cookie)).not.toContain('dining');
+    expect((await r.transactions.get('envA-tx'))?.category).toBe('other');
+    expect((await r.merchantRules.get('cafe'))?.category).toBe('other');
+    expect((await r.settings.get('budgets'))?.limits).toEqual({ other: 35 });
+    expect((await r.recurringCosts.list()).find((c) => c.name === 'Meal kit')?.category).toBe('other');
+    expect((await w.send('patch', '/api/transactions/envA-tx', alice.cookie, { category: 'dining' })).status).toBe(400);
+    expect((await w.send('put', '/api/budgets', alice.cookie, { limits: { dining: 5 } })).status).toBe(400);
+    expect((await w.get('/api/budgets', alice.cookie)).body.categories.some((c: { key: string }) => c.key === 'dining')).toBe(false);
+    // env B still has it, with its data
+    expect(await keys(bob.cookie)).toContain('dining');
+    expect((await w.repo('envB').transactions.get('envB-tx'))?.category).toBe('dining');
+    expect((await w.get('/api/budgets', bob.cookie)).body.categories.find((c: { key: string }) => c.key === 'dining').limit).toBe(222);
+    // the freed label can be used by a custom category; same-kind target is enforced
+    expect((await create(alice.cookie, 'Dining out')).status).toBe(201);
+    expect((await del(alice.cookie, 'shopping', 'income')).status).toBe(400);
+  });
+
+  it('a deleted built-in reappears in ?includeDeleted and can be restored, keeping moved transactions where they are', async () => {
+    await w.seedFinance('envA');
+    await del(alice.cookie, 'dining', 'groceries');
+    const all = (await w.get('/api/categories?includeDeleted=1', alice.cookie)).body;
+    expect(all.find((c: { key: string }) => c.key === 'dining')).toMatchObject({ label: 'Dining out', deleted: true });
+    expect((await w.send('post', '/api/categories/dining/restore', alice.cookie)).status).toBe(200);
+    expect(await keys(alice.cookie)).toContain('dining');
+    expect((await w.repo('envA').transactions.get('envA-tx'))?.category).toBe('groceries');
+    expect((await w.send('post', '/api/categories/dining/restore', alice.cookie)).status).toBe(400); // not deleted any more
+    expect(events.map((e) => e.event)).toContain('builtin_category_restored');
+  });
+
+  it('restore is refused (single) or skipped (all) when the default name is now used by another category', async () => {
+    await del(alice.cookie, 'dining');
+    await create(alice.cookie, 'dining out');
+    expect((await w.send('post', '/api/categories/dining/restore', alice.cookie)).status).toBe(409);
+    const all = await w.send('post', '/api/categories/restore-defaults', alice.cookie);
+    expect(all.body).toMatchObject({ ok: true, restored: [], skipped: ['Dining out'] });
+    expect(await keys(alice.cookie)).not.toContain('dining');
+  });
+
+  it('restore defaults undeletes built-ins and resets their names', async () => {
+    await del(alice.cookie, 'dining'); await del(alice.cookie, 'fees');
+    await w.send('patch', '/api/categories/travel', alice.cookie, { label: 'Trips' });
+    await w.send('patch', '/api/categories/other', alice.cookie, { label: 'Misc' });
+    const res = await w.send('post', '/api/categories/restore-defaults', alice.cookie);
+    expect(res.body.restored.sort()).toEqual(['Dining out', 'Fees']);
+    const list = (await w.get('/api/categories', alice.cookie)).body;
+    expect(list.map((c: { label: string }) => c.label)).toEqual(CATEGORIES.map((c) => c.label));
+    expect((await w.repo('envA').settings.get('categoryOverrides'))?.overrides).toEqual({});
+  });
+
+  it('a custom category that a deleted built-in pointed at is followed when that custom one is deleted', async () => {
+    const c = (await create(alice.cookie, 'Takeout')).body;
+    await del(alice.cookie, 'dining', c.key);
+    await del(alice.cookie, c.key, 'groceries');
+    const cats = await (await import('./lib/categoryLoader')).loadCategories(w.repo('envA'));
+    expect(cats.resolve('dining')).toBe('groceries');
+  });
+});
+
+describe('sync lands Plaid-mapped transactions of a deleted built-in in its reassignment target', () => {
+  async function setup() {
+    const r = w.repo('envA');
+    await r.items.set('item-s', { institutionName: 'Bank', accessTokenEnc: await encryptToken('tok'), cursor: null, status: 'ok', error: null, createdAt: 'x', lastSyncAt: null });
+    return r; // the mocked sync returns GENERAL_MERCHANDISE => shopping
+  }
+  it('uses reassignTo, follows chains, and falls back to other', async () => {
+    const r = await setup();
+    await w.send('delete', '/api/categories/shopping?reassignTo=home', alice.cookie);
+    await syncItem('item-s');
+    expect(await r.transactions.get('tx-s')).toMatchObject({ category: 'home', kind: 'spend' });
+    // chained: home deleted too, to entertainment
+    await w.send('delete', '/api/categories/home?reassignTo=entertainment', alice.cookie);
+    await r.items.merge('item-s', { cursor: null });
+    await syncItem('item-s');
+    expect((await r.transactions.get('tx-s'))?.category).toBe('entertainment');
+    // target deleted with the default -> other
+    await w.send('delete', '/api/categories/entertainment', alice.cookie);
+    await r.items.merge('item-s', { cursor: null });
+    await syncItem('item-s');
+    expect((await r.transactions.get('tx-s'))?.category).toBe('other');
+    // a hand-set category is still kept, and env B is unaffected
+    await w.send('patch', '/api/transactions/tx-s', alice.cookie, { category: 'travel' });
+    await r.items.merge('item-s', { cursor: null });
+    await syncItem('item-s');
+    expect((await r.transactions.get('tx-s'))?.category).toBe('travel');
+  });
+  it('env B keeps Plaid\'s mapping when env A deleted the built-in', async () => {
+    await w.send('delete', '/api/categories/shopping', alice.cookie);
+    const b = w.repo('envB');
+    await b.items.set('item-b', { institutionName: 'Bank', accessTokenEnc: await encryptToken('tok'), cursor: null, status: 'ok', error: null, createdAt: 'x', lastSyncAt: null });
+    await syncItem('item-b');
+    expect((await b.transactions.get('tx-s'))?.category).toBe('shopping');
   });
 });

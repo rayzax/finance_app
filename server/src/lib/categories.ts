@@ -36,24 +36,36 @@ export const CUSTOM_LABEL_MAX = 32;
 export const CUSTOM_CATEGORY_CAP = 50;
 export type CustomKind = 'spend' | 'income';
 export interface CustomCategoryDef { key: string; label: string; kind: CustomKind }
-export type CategoryEntry = CategoryDef & { custom: boolean };
+export type CategoryEntry = CategoryDef & { custom: boolean; required: boolean };
+
+/** Per-environment changes to a built-in category: a new label, or deleted (its data moved to `reassignTo`). */
+export interface BuiltinOverride { label?: string; deleted?: true; reassignTo?: string }
+export type BuiltinOverrides = Record<string, BuiltinOverride>;
+
+/** The app depends on these (spending fallback, income totals, transfer exclusion): they can be renamed, never deleted. */
+export const REQUIRED_KEYS: ReadonlySet<string> = new Set(['other', 'income', 'transfer']);
 
 /** Case-insensitive, trimmed form used to compare labels. */
 export const labelKey = (label: string): string => label.trim().toLowerCase();
 
 /**
- * The categories one environment can use: the built-ins plus its own custom ones. Resolves keys to labels and kinds and
- * answers "is this key valid here?" (a key of another environment is simply unknown).
+ * The categories one environment can use: the built-ins (minus the ones it deleted, with its renames) plus its own custom
+ * ones. Resolves keys to labels and kinds and answers "is this key valid here?" (a key of another environment, or a
+ * deleted built-in, is simply unknown).
  */
 export class CategorySet {
   readonly all: CategoryEntry[];
+  /** Built-ins this environment deleted, with their default labels. */
+  readonly deleted: CategoryEntry[];
   private readonly byKey = new Map<string, CategoryEntry>();
-  constructor(custom: CustomCategoryDef[] = []) {
+  constructor(custom: CustomCategoryDef[] = [], readonly overrides: BuiltinOverrides = {}) {
     const sorted = [...custom].sort((a, b) => a.label.localeCompare(b.label));
+    const builtin = CATEGORIES.map((c) => ({ ...c, label: overrides[c.key]?.label ?? c.label, custom: false, required: REQUIRED_KEYS.has(c.key) }));
     this.all = [
-      ...CATEGORIES.map((c) => ({ ...c, custom: false })),
-      ...sorted.map((c) => ({ key: c.key, label: c.label, kind: c.kind as Kind, custom: true })),
+      ...builtin.filter((c) => !overrides[c.key]?.deleted),
+      ...sorted.map((c) => ({ key: c.key, label: c.label, kind: c.kind as Kind, custom: true, required: false })),
     ];
+    this.deleted = CATEGORIES.filter((c) => overrides[c.key]?.deleted && !REQUIRED_KEYS.has(c.key)).map((c) => ({ ...c, custom: false, required: false }));
     for (const c of this.all) this.byKey.set(c.key, c);
   }
   get customList(): CategoryEntry[] { return this.all.filter((c) => c.custom); }
@@ -62,8 +74,19 @@ export class CategorySet {
   isSpendKey(k: unknown): k is string { return typeof k === 'string' && this.byKey.get(k)?.kind === 'spend'; }
   get(k: string): CategoryEntry | undefined { return this.byKey.get(k); }
   label(k: string): string { return this.byKey.get(k)?.label ?? 'Other'; }
-  kind(k: string): Kind { return this.byKey.get(k)?.kind ?? 'spend'; }
-  /** A label already taken (by a built-in or another custom category), ignoring `exceptKey`. */
+  /** A deleted built-in still has its original kind, so a stray document keeps bucketing correctly. */
+  kind(k: string): Kind { return this.byKey.get(k)?.kind ?? BY_KEY.get(k)?.kind ?? 'spend'; }
+  /** A category key that is valid here: `k` itself, else (a deleted built-in) its recorded target, following chains, finally `other`. */
+  resolve(k: string): string {
+    let cur = k;
+    for (let i = 0; i < 25 && !this.isKey(cur); i++) {
+      const next = this.overrides[cur]?.reassignTo;
+      if (!next) break;
+      cur = next;
+    }
+    return this.isKey(cur) ? cur : 'other';
+  }
+  /** A label already taken (by a visible built-in or custom category), ignoring `exceptKey`. */
   labelTaken(label: string, exceptKey?: string): boolean {
     const l = labelKey(label);
     return this.all.some((c) => c.key !== exceptKey && labelKey(c.label) === l);
